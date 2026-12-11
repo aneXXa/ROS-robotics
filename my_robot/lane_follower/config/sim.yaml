@@ -1,0 +1,64 @@
+lane_follower:
+  ros__parameters:
+    use_sim_time: true
+    image_topic: /camera/image_raw
+    cmd_vel_topic: /cmd_vel
+    frame_id: base_link
+    publish_rate_hz: 20.0
+    image_timeout_s: 1.5
+
+    cruise_speed: 0.14
+    max_w: 1.15
+    lane_kp: 1.35
+    lane_kd: 0.12
+    lane_ema: 0.35
+    w_slew: 0.08
+    target_x_frac: 0.50
+
+    roi_top_frac: 0.42
+    roi_bottom_frac: 0.92
+    zone_top_frac: 0.42
+    zone_bottom_frac: 0.95
+    lane_rows: 9
+    default_half_width_px: 100.0
+    stop_line_ratio: 0.03
+
+    white_h_low: 0
+    white_h_high: 179
+    white_s_low: 0
+    white_s_high: 45
+    white_v_low: 160
+    white_v_high: 255
+    yellow_h_low: 18
+    yellow_h_high: 40
+    yellow_s_low: 60
+    yellow_s_high: 255
+    yellow_v_low: 80
+    yellow_v_high: 255
+    green_h_low: 35
+    green_h_high: 95
+    green_s_low: 45
+    green_s_high: 255
+    green_v_low: 35
+    green_v_high: 255
+    brake_h_low: 5
+    brake_h_high: 30
+    brake_s_low: 30
+    brake_s_high: 220
+    brake_v_low: 15
+    brake_v_high: 150
+
+    green_votes: 3
+    auto_start_s: 8.0
+
+    accel_speed: 0.30
+    creep_speed: 0.08
+    brake_stop_axle_x: 2.794
+    brake_hold_s: 1.05
+
+    bump_speed: 0.08
+    zigzag_speed: 0.11
+    construction_speed: 0.12
+    construction_pass_speed: 0.10
+    parking_hold_s: 2.05
+    barrier_approach_speed: 0.09
