@@ -5,10 +5,9 @@ lane_follower:
     cmd_vel_topic: /cmd_vel
     frame_id: base_link
     publish_rate_hz: 20.0
-    image_timeout_s: 1.0
     cruise_speed: 0.12
-    auto_start_s: 0.0
-    accel_speed: 0.25
-    creep_speed: 0.07
-    bump_speed: 0.07
-    zigzag_speed: 0.10
+    green_votes: 3
+    lane_kp: 0.45
+    brake_stop_row: 400
+    barrier_stop_row: 450
+    park_look_split_px: 320.0

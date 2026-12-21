@@ -101,6 +101,32 @@ ros2 topic pub -r 10 /cmd_vel geometry_msgs/msg/TwistStamped \
   '{header: {frame_id: "base_link"}, twist: {linear: {x: 0.2}, angular: {z: 0.0}}}'
 ```
 
+## Миссия: симуляция и реальный робот
+
+Нода `lane_follower` едет по известной осевой линии и поправляет курс по камере. Остановка в зоне торможения принимается по коричневой разметке в кадре. Свободное парковочное место выбирается по зелёному маркеру, который камера видит после поворота к боксам.
+
+Симуляция, после `source` ROS 2 и рабочего пространства:
+
+```bash
+ros2 launch robot_bringup autorace_2026.launch.py
+ros2 launch lane_follower lane_follower.launch.py
+ros2 run referee_console sim_track_control light cycle
+# После TRIAL barrier STOP:
+ros2 run referee_console sim_track_control gate open
+```
+
+`lane_follower.launch.py` читает `config/sim.yaml` и ставит `use_sim_time:=true`.
+
+Реальный робот на ROS 2 Lyrical. Этот репозиторий не поднимает драйверы робота. До запуска миссии должны быть топики `/camera/image_raw`, `/scan`, `/imu` с ориентацией, `/odom`, и робот должен принимать `geometry_msgs/msg/TwistStamped` на `/cmd_vel`. Поставьте робота на линию старта носом вдоль трассы и обнулите одометрию в этой позе: миссия считает старт началом координат, курс 0.
+
+```bash
+source /opt/ros/lyrical/setup.bash
+source install/setup.bash
+ros2 launch lane_follower lane_follower_real.launch.py
+```
+
+На реальной трассе светофор и шлагбаум переключает судья, а не `sim_track_control`. Пороги камеры в коде сняты с симулятора; на реальной камере их может понадобиться поправить после первого кадра.
+
 ## Управление трассой в симуляторе
 
 Утилита `sim_track_control` позволяет репетировать случайную жеребьёвку, светофор и шлагбаум:

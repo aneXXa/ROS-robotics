@@ -45,6 +45,10 @@ class MissionNode(Node):
         self.declare_parameter('publish_rate_hz', 20.0)
         self.declare_parameter('cruise_speed', 0.16)
         self.declare_parameter('green_votes', 3)
+        self.declare_parameter('lane_kp', 0.45)
+        self.declare_parameter('brake_stop_row', 400)
+        self.declare_parameter('barrier_stop_row', 450)
+        self.declare_parameter('park_look_split_px', 320.0)
 
         self._bridge = CvBridge()
         self._vision = Vision(_vision_defaults())
@@ -52,16 +56,25 @@ class MissionNode(Node):
         self._pose: Optional[Pose] = None
         self._raw_odom: Optional[Pose] = None
         self._imu_yaw: Optional[float] = None
+        self._slip_travel = 0.0
+        self._slip_front0: Optional[float] = None
+        self._slip_hold = False
+        self._slip_hold_front = 99.0
         self._scan: Optional[LaserScan] = None
         self._lidar = LidarOut(99.0, 99.0, 99.0, None, None, None, 99.0)
         self._image: Optional[object] = None
-        self._vout = VisionOut(0.0, False, 0.0, 0.0, False, None, False, None)
+        self._image_seq = 0
+        self._vout = VisionOut(
+            0.0, False, 0.0, 0.0, False, None, None, False, None, None, 0.0, None, False, 0.0, 0.0
+        )
 
         self._phase = 'wait_light'
         self._light_votes = 0
         self._saw_stop_light = False
         self._brake_hold_t: Optional[float] = None
         self._brake_done = False
+        self._brake_seen = False
+        self._brake_near_prev = 0.0
         self._bumps = set()
         self._construct_passed = 0
         self._construct_side: Optional[str] = None
@@ -69,11 +82,22 @@ class MissionNode(Node):
         self._park_phase = 'seek'
         self._park_free: Optional[str] = None
         self._park_seen = 0
+        self._park_look_votes: list[float] = []
+        self._park_look_t: Optional[float] = None
+        self._park_look_seq = -1
         self._park_mark: Optional[tuple[float, float]] = None
         self._park_recenter_t: Optional[float] = None
         self._park_hold_t: Optional[float] = None
+        self._park_rejoin_t: Optional[float] = None
+        self._rejoin_free: Optional[str] = None
+        self._park_exit_votes = 0
+        self._park_exit_seq = -1
+        self._park_exit_seen = False
         self._park_done = False
+        self._park_marker_fwd = None
         self._barrier_phase = 'approach'
+        self._barrier_line = False
+        self._barrier_line_row = 0
         self._barrier_open_votes = 0
         self._barrier_done = False
         self._finish_crossed = False
@@ -122,6 +146,30 @@ class MissionNode(Node):
         fwd = math.cos(prev_yaw) * dx + math.sin(prev_yaw) * dy
         left = -math.sin(prev_yaw) * dx + math.cos(prev_yaw) * dy
         yaw = self._imu_yaw
+        # After parking, block 3 can stop the car while the wheels keep turning.
+        # Hold the fused pose then, so the follower does not start the west
+        # descent from wheel slip. Construction offsets still need the wheel pose.
+        if self._park_done:
+            front = float(self._lidar.front_min)
+            if self._slip_hold:
+                if front < self._slip_hold_front - 0.05 or front > 1.00:
+                    self._slip_hold = False
+                    self._slip_travel = 0.0
+                    self._slip_front0 = front
+            elif fwd > 0.002:
+                if self._slip_front0 is None:
+                    self._slip_front0 = front
+                self._slip_travel += fwd
+                if self._slip_travel >= 0.10:
+                    closed = self._slip_front0 - front
+                    if front < 0.90 and closed < 0.03:
+                        self._slip_hold = True
+                        self._slip_hold_front = front
+                    self._slip_travel = 0.0
+                    self._slip_front0 = front
+            if self._slip_hold and fwd > 0.0:
+                fwd = 0.0
+                left = 0.0
         x = self._pose[0] + math.cos(yaw) * fwd - math.sin(yaw) * left
         y = self._pose[1] + math.sin(yaw) * fwd + math.cos(yaw) * left
         self._pose = (x, y, yaw)
@@ -138,6 +186,7 @@ class MissionNode(Node):
             self.get_logger().warning(f'cv_bridge: {exc}')
             return
         self._image = bgr
+        self._image_seq += 1
         self._vout = self._vision.process(bgr)
         light = _traffic_light(bgr)
         self._light = light
@@ -190,16 +239,32 @@ class MissionNode(Node):
 
         if not self._brake_done:
             return self._brake(x)
-        # Remember the free bay while passing the construction straight.
-        if not self._park_done and y > 3.05 and x < 1.40 and self._construct_passed < 3:
-            seen = self._choose_bay()
-            if seen is not None:
-                if seen == self._park_free:
-                    self._park_seen += 1
-                else:
-                    self._park_free = seen
-                    self._park_seen = 1
-        if not self._park_done and (self._park_phase != 'seek' or self._near_parking(x, y)):
+        # If the first pass never had a clear look, come back after the blocks.
+        if (
+            self._construct_passed >= 3
+            and self._park_free is None
+            and self._park_phase == 'seek'
+            and y > 3.05
+        ):
+            self._park_phase = 'back'
+        # Look for the free bay only when no construction block is close ahead.
+        # The look used to start inside the block gap and skip the lidar offset.
+        looking = self._park_phase in ('look', 'return', 'rejoin')
+        early_look = (
+            self._park_phase == 'seek'
+            and self._park_free is None
+            and y > 3.15
+            and 0.85 < x < 1.18
+            and self._lap_progress > 150
+            and self._lidar.front_min > 0.60
+        )
+        if not self._park_done and (
+            looking
+            or early_look
+            or self._park_phase not in ('seek', 'seen')
+            or self._park_free is not None
+            or self._near_parking(x, y)
+        ):
             return self._parking(x, y, yaw)
         if not self._barrier_done and self._near_barrier(x, y):
             return self._barrier(x, y, yaw)
@@ -219,6 +284,14 @@ class MissionNode(Node):
             speed = min(speed, 0.09)
         if y < -0.45 and self._lap_progress > 250:
             speed = min(speed, 0.09)
+        # The west descent and the southeast corner are narrow. Use path progress,
+        # because the pose drifts after parking and the corner index does not.
+        if (
+            190 <= self._lap_progress <= 235
+            or 268 <= self._lap_progress <= 310
+            or (self._barrier_done and self._lap_progress >= 335)
+        ):
+            speed = min(speed, 0.08)
         # Slow into the corner that leaves the east straight.
         if x > 3.20 and y > 2.40:
             speed = min(speed, 0.08)
@@ -234,31 +307,88 @@ class MissionNode(Node):
             self.get_logger().info('TRIAL bumps_zigzag DONE')
 
         v, w = self._follow(speed)
-        # After parking the car re-enters the construction straight. The last block
-        # is still ahead, and a fresh side reading there has pointed the wrong way.
         if self._park_done and self._construct_free and x > CONSTRUCT_X[-1] - 0.28 and y > 3.05:
-            # The first pass cleared block 3 near world y=1.78. A 0.12 m shift
-            # after the short parking exit stayed too close and the body met the block.
-            v, w = self._construction(
-                x, y, yaw, v, w, force_side=self._construct_free, shift=0.24
-            )
+            # Block 3 is still beside the lane. Offset only while it is close,
+            # then let the camera bring the car back to the lane center.
+            if self._lidar.front_min < 0.80:
+                v, w = self._construction(
+                    x, y, yaw, v, w, force_side=self._construct_free, shift=0.16
+                )
+            elif self._vout.lane_ok:
+                v, w = self._camera_correct(v, w)
         elif self._in_construction(x, y):
             v, w = self._construction(x, y, yaw, v, w)
+        else:
+            v, w = self._camera_correct(v, w)
+        # After parking the fused x can sit ahead of the car. On the eastbound
+        # straight that makes the follower start the southeast turn early, and
+        # the right wheel leaves the lane. While that straight lane is centered
+        # in view, follow the camera and ignore the path turn. The corner itself
+        # moves the lane center, and then the path turn is allowed.
+        if (
+            self._park_done
+            and not self._barrier_done
+            and abs(yaw) < 0.30
+            and 1.55 < y < 2.05
+            and self._vout.debug_center_x is not None
+            and abs(float(self._vout.lane_error)) < 0.28
+        ):
+            err = float(self._vout.lane_error)
+            kp = float(self.get_parameter('lane_kp').value)
+            w = clamp(-kp * err - 0.6 * yaw, -0.20, 0.20)
+        # On the two narrow corners the camera can lose an edge and the outer
+        # wheel crosses the line. Steer away from the nearer side wall.
+        # The southeast corner hides both lane edges. A left bias keeps the car
+        # from cutting inside, where the right wheel left the lane.
+        if 268 <= self._lap_progress <= 310 and self._vout.debug_center_x is None:
+            w = clamp(w + 0.22, -1.15, 1.15)
         return v, w
 
+    def _camera_correct(self, v: float, w: float) -> tuple[float, float]:
+        """Nudge the path command toward the lane center seen by the camera."""
+        # On a corner one edge can leave the ROI, so lane_ok drops. The remaining
+        # center is still the camera correction that keeps the wheel off the line.
+        if self._vout.debug_center_x is None or self._vout.brake_far_row is not None:
+            return v, w
+        err = float(self._vout.lane_error)
+        if abs(err) > 0.55:
+            return v, w
+        kp = float(self.get_parameter('lane_kp').value)
+        # Positive lane error means the lane center is right of the image target.
+        return v, clamp(w - kp * err, -1.15, 1.15)
+
     def _brake(self, x: float) -> tuple[float, float]:
+        far = self._vout.brake_far_row
+        near = float(self._vout.brake_near)
+        if far is not None or near > 0.20:
+            self._brake_seen = True
         if self._brake_hold_t is not None:
+            self._brake_near_prev = near
             if self._now() - self._brake_hold_t >= 1.80:
                 self._brake_done = True
-                self.get_logger().info(f'TRIAL accel_brake DONE axle_x={x:.3f}')
+                self.get_logger().info(
+                    f'TRIAL accel_brake DONE axle_x={x:.3f} camera_row={far}'
+                )
                 return 0.0, 0.0
             return 0.0, 0.0
-        if x >= BRAKE_STOP_X:
+        stop_row = int(self.get_parameter('brake_stop_row').value)
+        paint_at_bumper = far is not None and far >= stop_row
+        paint_just_passed = (
+            self._brake_seen and far is None and near < 0.08 and self._brake_near_prev > 0.25
+        )
+        self._brake_near_prev = near
+        # The stop is the camera seeing the brown zone reach the bumper.
+        # Odometry x is logged, and it does not trigger the stop by itself.
+        if self._brake_seen and (paint_at_bumper or paint_just_passed):
             self._brake_hold_t = self._now()
-            self.get_logger().info(f'TRIAL accel_brake STOP axle_x={x:.3f} zone={BRAKE_ZONE}')
+            self.get_logger().info(
+                f'TRIAL accel_brake STOP axle_x={x:.3f} camera_row={far} '
+                f'near={near:.2f} zone={BRAKE_ZONE}'
+            )
             return 0.0, 0.0
-        speed = 0.09 if x >= BRAKE_ZONE[0] - 0.12 else 0.28
-        return self._follow(speed)
+        speed = 0.09 if (far is not None or x >= BRAKE_ZONE[0] - 0.12) else 0.28
+        v, w = self._follow(speed)
+        return self._camera_correct(v, w)
 
     def _in_construction(self, x: float, y: float) -> bool:
         # Blocks stay on the road after the construction trial, including block 3
@@ -288,7 +418,8 @@ class MissionNode(Node):
             self._construct_free = lid.free_side
         # Count a block as passed once the axle is west of it and the front is clear.
         passed = sum(1 for bx in CONSTRUCT_X if x < bx - 0.18)
-        if passed > self._construct_passed and (lid.front_min > 0.50 or passed >= 3):
+        # A blocked front means the axle has not cleared the block, even if odometry drifted.
+        if passed > self._construct_passed and lid.front_min > 0.50:
             self._construct_passed = passed
             self.get_logger().info(f'TRIAL construction block {passed} passed')
             self._construct_side = None
@@ -308,28 +439,97 @@ class MissionNode(Node):
         # Bays sit beside the construction straight, so parking starts only after all three blocks.
         return (
             (not self._park_done)
+            and self._park_free is not None
             and self._construct_passed >= 3
+            and x < 0.18
             and y > 2.90
             and self._lap_progress > 170
         )
 
     def _parking(self, x: float, y: float, yaw: float) -> tuple[float, float]:
+        if self._park_phase == 'seen':
+            # Bay choice is already done. Start the parking maneuver.
+            self._park_phase = 'seek'
+        if self._park_phase == 'back':
+            return self._back_to_look(x, y, yaw)
+        if self._park_phase == 'again':
+            # After the look, drive west past the blocks again before parking.
+            if x < 0.12 and self._lidar.front_min > 0.50:
+                self._park_phase = 'seek'
+                return 0.0, 0.0
+            v, w = self._follow(0.08)
+            if self._in_construction(x, y):
+                return self._construction(x, y, yaw, v, w)
+            return v, w
         if self._park_phase == 'seek':
-            free = self._choose_bay()
-            if free is not None:
-                if free == self._park_free:
-                    self._park_seen += 1
-                else:
-                    self._park_free = free
-                    self._park_seen = 1
-            if self._park_free is not None and self._park_seen >= 2:
-                self._park_phase = 'recenter'
-                self._park_recenter_t = self._now()
-                self.get_logger().info(f'TRIAL parking free_bay={self._park_free}')
+            # Look before the car passes the bays. Construction ends west of them,
+            # where the right-bay marker is no longer in the camera view.
+            if self._park_free is not None:
+                # Drive to the free bay on the road, then turn in. Reversing
+                # from west of the bays can pin the car on a north block.
+                self._park_phase = 'approach'
                 return 0.0, 0.0
-            if x <= -0.15:
+            centered = abs(y - PARK_ROAD_Y) < 0.08 and abs(wrap_pi(math.pi - yaw)) < 0.20
+            clear = self._lidar.front_min > 0.60
+            if not centered or not clear or not (0.85 < x < 1.18):
+                if self._in_construction(x, y):
+                    v, w = self._follow(0.08)
+                    return self._construction(x, y, yaw, v, w)
+                return self._camera_correct(*self._follow(0.08))
+            self._park_phase = 'look'
+            self._park_look_votes = []
+            self._park_look_seq = self._image_seq
+            self._park_look_t = self._now()
+            return 0.0, 0.0
+
+        if self._park_phase == 'approach':
+            return self._approach_bay(x, y, yaw)
+        if self._park_phase == 'rejoin':
+            return self._rejoin_road(x, y, yaw)
+
+        if self._park_phase == 'look':
+            # Face the bays. From this view the marker centroid separates the two bays.
+            look_yaw = math.pi + 1.0
+            err = wrap_pi(look_yaw - yaw)
+            if abs(err) > 0.08:
+                # Do not classify while turning: the forward view puts the marker
+                # at a different image x than the look pose.
+                self._park_look_votes = []
+                self._park_look_seq = self._image_seq
+                return 0.0, clamp(1.3 * err, -0.55, 0.55)
+            # Count only frames that arrived after the look heading was reached.
+            if self._image_seq != self._park_look_seq and self._vout.marker_seen and self._vout.marker_cx is not None:
+                self._park_look_seq = self._image_seq
+                self._park_look_votes.append(float(self._vout.marker_cx))
+            if len(self._park_look_votes) < 6:
+                if self._park_look_t is not None and self._now() - self._park_look_t > 6.0:
+                    self.get_logger().warning('TRIAL parking camera marker not seen')
+                    self._park_look_t = self._now()
                 return 0.0, 0.0
-            return self._follow(0.08)
+            votes = sorted(self._park_look_votes)
+            marker_cx = votes[len(votes) // 2]
+            split = float(self.get_parameter('park_look_split_px').value)
+            # At the look pose, the left-bay marker sits farther right in the image.
+            occupied = 'left' if marker_cx >= split else 'right'
+            self._park_free = 'right' if occupied == 'left' else 'left'
+            self._park_marker_fwd = None
+            self._park_phase = 'return'
+            self.get_logger().info(
+                f'TRIAL parking free_bay={self._park_free} marker_cx={marker_cx:.0f} '
+                f'occupied={occupied} yaw={yaw:.2f} x={x:.2f} y={y:.2f}'
+            )
+            return 0.0, 0.0
+
+        if self._park_phase == 'return':
+            err = wrap_pi(math.pi - yaw)
+            if abs(err) > 0.10:
+                return 0.0, clamp(1.3 * err, -0.55, 0.55)
+            # The look station is east of the bays. Approach the free bay from
+            # here. Driving west past the bays first makes the return turn across
+            # the road and enter beside the wrong bay.
+            self._construct_side = None
+            self._park_phase = 'seen'
+            return 0.0, 0.0
 
         assert self._park_free is not None
 
@@ -356,10 +556,13 @@ class MissionNode(Node):
             fwd, left = obs
             if abs(yaw_err) > 0.18:
                 return 0.0, clamp(1.5 * yaw_err, -0.55, 0.55)
-            if abs(fwd - target_fwd) > 0.06 or backed < 0.30:
-                # Marker ahead of the target means the free bay is still farther west.
-                speed = 0.06 if fwd > target_fwd and backed >= 0.30 else -0.05
-                return speed, clamp(1.6 * yaw_err + (bias if speed < 0.0 else 0.0), -0.45, 0.45)
+            # Reverse clear of the blocks first. After that, follow the marker
+            # instead of reversing whenever the traveled distance sits on 0.30 m.
+            if backed < 0.30:
+                return -0.05, clamp(1.6 * yaw_err + bias, -0.45, 0.45)
+            if abs(fwd - target_fwd) > 0.06:
+                speed = 0.06 if fwd > target_fwd else -0.05
+                return speed, clamp(1.6 * yaw_err, -0.45, 0.45)
             self._park_phase = 'turn'
             self.get_logger().info(
                 f'TRIAL parking aligned free={self._park_free} marker_fwd={fwd:.2f} left={left:.2f}'
@@ -388,28 +591,237 @@ class MissionNode(Node):
             if self._park_hold_t is not None and self._now() - self._park_hold_t >= 2.10:
                 self._park_phase = 'exit'
                 self._park_mark = (x, y)
+                self._park_exit_votes = 0
+                self._park_exit_seq = self._image_seq
+                self._park_exit_seen = False
                 self.get_logger().info('TRIAL parking hold DONE')
             return 0.0, 0.0
 
         if self._park_phase == 'exit':
             traveled = 0.0 if self._park_mark is None else math.hypot(x - self._park_mark[0], y - self._park_mark[1])
-            # Straight reverse from the right bay meets the north block, so the
-            # axle stops short of the center. The remembered free side clears the rest.
-            if traveled >= 0.95:
+            # The mouth line enters the lower frame while the car is still in the
+            # bay, then leaves once the axle is on the road. Stop on that falling
+            # edge. A block or a close rear return stops the reverse sooner.
+            white = float(self._vout.exit_white)
+            if self._image_seq != self._park_exit_seq:
+                self._park_exit_seq = self._image_seq
+                if white >= 0.40:
+                    self._park_exit_seen = True
+                    self._park_exit_votes = 0
+                elif self._park_exit_seen and white <= 0.22:
+                    self._park_exit_votes += 1
+                else:
+                    self._park_exit_votes = 0
+            rear = self._rear_min()
+            rear_close = rear is not None and rear < 0.16 and traveled > 0.35
+            # A partial block at the side of the frame is the next road block,
+            # not the bay. Only a block that fills the camera stops the reverse.
+            block_close = float(self._vout.exit_block) >= 0.70 and traveled > 0.25
+            on_road = self._park_exit_votes >= 2
+            # Pose travel slips in the bay, so a 0.72 m cap can stop the axle
+            # short of the lane. The lane center is the camera check that the
+            # car is back on the road.
+            lane_on_road = (
+                traveled > 0.40
+                and self._vout.debug_center_x is not None
+                and abs(float(self._vout.lane_error)) < 0.45
+            )
+            if on_road or lane_on_road or rear_close or block_close or traveled >= 1.05:
                 err = wrap_pi(math.pi - yaw)
                 if abs(err) < 0.12:
-                    # Parking slip makes the integrated pose unreliable. The exit pose is known.
-                    bay_x = PARK_BAY_X[self._park_free]
-                    self._pose = (bay_x, PARK_ROAD_Y, math.pi)
-                    self._park_done = True
-                    self._path.reset_near(bay_x, PARK_ROAD_Y)
-                    self.get_logger().info('TRIAL parking DONE')
+                    # Stopped short of the lane center. Rejoin with the camera
+                    # before the west corner.
+                    self._park_phase = 'rejoin'
+                    self._park_rejoin_t = self._now()
+                    self.get_logger().info(
+                        f'TRIAL parking exit white={white:.2f} '
+                        f'block={float(self._vout.exit_block):.2f} rear={rear} travel={traveled:.2f}'
+                    )
                     return 0.0, 0.0
                 return 0.0, clamp(1.5 * err, -0.65, 0.65)
             err = wrap_pi(-math.pi / 2.0 - yaw)
-            return -0.08, clamp(1.2 * err, -0.40, 0.40)
+            return -0.07, clamp(1.2 * err, -0.40, 0.40)
 
         return 0.0, 0.0
+
+    def _back_to_look(self, x: float, y: float, yaw: float) -> tuple[float, float]:
+        """Drive east to the look station after the westbound construction pass."""
+        if 0.92 < x < 1.08 and abs(y - PARK_ROAD_Y) < 0.10:
+            self._park_phase = 'look'
+            self._park_look_votes = []
+            self._park_look_seq = self._image_seq
+            self._park_look_t = self._now()
+            return 0.0, 0.0
+        # Face east first if the car is still pointing west at the end of the straight.
+        if x < 0.90 and abs(wrap_pi(yaw)) > 0.45:
+            return 0.0, clamp(1.3 * wrap_pi(0.0 - yaw), -0.55, 0.55)
+        tx = 1.00 if x > 1.08 else min(x + 0.28, 1.02)
+        ty = PARK_ROAD_Y
+        if self._lidar.front_min < 0.62 and self._lidar.free_side is not None:
+            # Shift the aim point toward the free side of the robot.
+            side = 0.16 if self._lidar.free_side == 'left' else -0.16
+            ty += side if math.cos(yaw) >= 0.0 else -side
+        target_yaw = math.atan2(ty - y, tx - x)
+        err = wrap_pi(target_yaw - yaw)
+        v = 0.08 * max(0.25, 1.0 - abs(err) / 1.2)
+        if abs(err) > 0.9:
+            v = 0.04
+        return v, clamp(2.0 * err, -0.7, 0.7)
+
+    def _approach_bay(self, x: float, y: float, yaw: float) -> tuple[float, float]:
+        """Stop beside the free bay, facing west, then hand over to the turn-in."""
+        target = PARK_BAY_X[self._park_free]
+        facing_west = abs(wrap_pi(math.pi - yaw)) < 0.25
+        obs = self._marker_obs() if facing_west else None
+        marker_holds_stop = False
+        if obs is not None:
+            occupied = 'left' if self._park_free == 'right' else 'right'
+            # Facing west, forward points toward decreasing x.
+            target_fwd = target - PARK_BAY_X[occupied]
+            fwd, left = obs
+            # On the road the marker sits about 0.85 m to the left. A hit outside
+            # that band is not the bay marker beside the car.
+            # The bay marker is often 0.60-0.75 m to the left. A 0.70 m floor
+            # rejects that hit, and the car then drives past the free bay.
+            if abs(fwd - target_fwd) < 0.10 and 0.58 < left < 1.05:
+                x_est = PARK_BAY_X[occupied] + fwd
+                # Slip on the way to the bay leaves y short. Entry stops when
+                # y reaches 2.70, so a short y ends the reverse on the road.
+                self._pose = (x_est, PARK_ROAD_Y, yaw)
+                self._park_phase = 'turn'
+                self.get_logger().info(
+                    f'TRIAL parking aligned free={self._park_free} '
+                    f'marker_fwd={fwd:.2f} left={left:.2f} x={x_est:.2f}'
+                )
+                return 0.0, 0.0
+            # The marker is visible and the bay is not beside the axle yet.
+            # Do not turn in from the drifted axle pose.
+            marker_holds_stop = True
+        if (
+            not marker_holds_stop
+            and abs(x - target) < 0.07
+            and abs(wrap_pi(math.pi - yaw)) < 0.25
+            and abs(y - PARK_ROAD_Y) < 0.12
+        ):
+            self._park_phase = 'turn'
+            self.get_logger().info(
+                f'TRIAL parking aligned free={self._park_free} x={x:.2f} y={y:.2f}'
+            )
+            return 0.0, 0.0
+        # Prefer the marker for the drive direction. Drifted axle x can point
+        # the other way while the free bay is still ahead. A block offset can
+        # turn the car off west and hide the marker; the last marker distance
+        # still says the bay is ahead, so do not reverse on the pose.
+        ahead = x > target + 0.04
+        if obs is not None:
+            occupied = 'left' if self._park_free == 'right' else 'right'
+            target_fwd = target - PARK_BAY_X[occupied]
+            # The stop window reaches target_fwd-0.10. Reversing at
+            # target_fwd+0.04 turns the car around while that window is
+            # still open, and the eastbound leg hits the construction block.
+            ahead = obs[0] > target_fwd - 0.10
+            self._park_marker_fwd = obs[0]
+        elif self._park_marker_fwd is not None:
+            occupied = 'left' if self._park_free == 'right' else 'right'
+            target_fwd = target - PARK_BAY_X[occupied]
+            ahead = self._park_marker_fwd > target_fwd - 0.10
+        if ahead and abs(wrap_pi(math.pi - yaw)) > 0.35:
+            return 0.0, clamp(1.3 * wrap_pi(math.pi - yaw), -0.55, 0.55)
+        if ahead:
+            # Westbound, same direction as construction.
+            v, w = self._follow(0.08)
+            if self._in_construction(x, y) or self._lidar.front_min < 0.70:
+                return self._construction(x, y, yaw, v, w)
+            return v, w
+        # Eastbound if the car is already west of the bay.
+        # The westbound side shift is the wrong way here: beside the north block
+        # the free-side reading chatters and walks the car onto the block.
+        # Stay on the road center and let the camera hold the lane.
+        if abs(wrap_pi(yaw)) > 0.45:
+            return 0.0, clamp(1.3 * wrap_pi(0.0 - yaw), -0.55, 0.55)
+        tx = min(x + 0.25, target)
+        ty = PARK_ROAD_Y
+        err = wrap_pi(math.atan2(ty - y, tx - x) - yaw)
+        v, w = 0.07, clamp(2.0 * err, -0.7, 0.7)
+        return self._camera_correct(v, w)
+
+    def _rejoin_road(self, x: float, y: float, yaw: float) -> tuple[float, float]:
+        """After leaving the bay, pass the last block and center on the lane."""
+        # Near the west corner one lane edge leaves the ROI, so lane_ok drops.
+        # The remaining center estimate is still usable for a short correction.
+        seen = self._vout.debug_center_x is not None and abs(float(self._vout.lane_error)) < 0.60
+        centered = seen and abs(float(self._vout.lane_error)) < 0.10
+        if centered:
+            self._park_rejoin_votes = getattr(self, '_park_rejoin_votes', 0) + 1
+        else:
+            self._park_rejoin_votes = 0
+        facing_west = abs(wrap_pi(yaw - math.pi)) < 0.20
+        marker = self._marker_obs() if facing_west else None
+        front = float(self._lidar.front_min)
+        free = self._lidar.free_side
+        # A block still ahead hides the lane and sits on one side of the road.
+        # Once that block is behind the car, the west straight is clear and the
+        # rejoin can hand off even if the camera has not centered yet.
+        block_ahead = front < 0.90 or self._rejoin_free is not None
+        centered_ready = self._park_rejoin_votes >= 4
+        road_clear = facing_west and not block_ahead and front >= 0.90
+        if facing_west and (centered_ready or road_clear):
+            # Reverse slip leaves y short of the road. The parking road center is
+            # a known place, so put the pose back on it before the path follower
+            # takes over. A short y sends the follower onto the west descent.
+            yaw_now = yaw if self._imu_yaw is None else self._imu_yaw
+            x_fix = x
+            marker_fwd = None if marker is None else marker[0]
+            if marker is not None and self._park_free is not None:
+                occupied = 'left' if self._park_free == 'right' else 'right'
+                # Facing west, forward points toward decreasing x.
+                x_fix = PARK_BAY_X[occupied] + marker[0]
+            self._pose = (x_fix, PARK_ROAD_Y, yaw_now)
+            self._park_done = True
+            self._path.reset_near(x_fix, PARK_ROAD_Y)
+            self.get_logger().info(
+                f'TRIAL parking DONE rejoin seen={seen} '
+                f'err={float(self._vout.lane_error):.2f} '
+                f'marker_fwd={marker_fwd} x={x_fix:.3f}'
+            )
+            return 0.0, 0.0
+        near_west = abs(wrap_pi(yaw - math.pi)) < 0.70
+        # The block hides both lane edges, so the camera cannot steer. Move
+        # toward the open side of the block until the lane center returns.
+        # Facing west, free right is north and free left is south. Keep this
+        # arc while the heading is still near west; the open-side turn itself
+        # leaves the narrow west window.
+        if near_west and not seen and front < 0.80 and (free is not None or self._rejoin_free is not None):
+            if self._rejoin_free is None:
+                self._rejoin_free = free
+            w = -0.38 if self._rejoin_free == 'right' else 0.38
+            if front < 0.26:
+                return -0.04, 0.0
+            return 0.035, w
+        if not facing_west:
+            return 0.05, clamp(1.2 * wrap_pi(math.pi - yaw), -0.40, 0.40)
+        if front < 0.30:
+            return -0.04, 0.0
+        # Steer from the camera only. The path follower still has the slipped parking pose.
+        if seen:
+            err = float(self._vout.lane_error)
+            kp = float(self.get_parameter('lane_kp').value)
+            return 0.05, clamp(-1.6 * kp * err - 0.4 * wrap_pi(yaw - math.pi), -0.50, 0.50)
+        return 0.04, clamp(1.2 * wrap_pi(math.pi - yaw), -0.40, 0.40)
+
+    def _rear_min(self) -> Optional[float]:
+        """Nearest return behind the car. Laser angle 0 points backward."""
+        if self._scan is None:
+            return None
+        best = None
+        angle_min = float(self._scan.angle_min)
+        inc = float(self._scan.angle_increment)
+        for i, r in enumerate(self._scan.ranges):
+            if r is None or not math.isfinite(r) or r < 0.06 or r > 2.5:
+                continue
+            if abs(angle_min + i * inc) < 0.40:
+                best = float(r) if best is None else min(best, float(r))
+        return best
 
     def _marker_obs(self) -> Optional[tuple[float, float]]:
         """Median marker hit in the robot frame: forward, left."""
@@ -479,15 +891,39 @@ class MissionNode(Node):
     def _barrier(self, x: float, y: float, yaw: float) -> tuple[float, float]:
         closed = _boom_closed(self._image)
         if self._barrier_phase == 'approach':
-            # Front edge must stay before the stop line. Pose and the painted line both count.
-            line_seen = bool(self._vout.stop_line) and x < 1.15
-            if x <= BARRIER_STOP_AXLE_X or line_seen:
+            # Wheel travel drifts after parking, so the axle pose is not the stop.
+            # The painted line drops toward the bumper as the car closes. Front
+            # lidar is not that distance: beside the gate it reads nearer, then farther.
+            row = self._vout.stop_line_row
+            if row is not None:
+                self._barrier_line = True
+                self._barrier_line_row = max(self._barrier_line_row, int(row))
+            stop_row = int(self.get_parameter('barrier_stop_row').value)
+            line_at_bumper = row is not None and row >= stop_row
+            # The bar leaves the frame just before the bumper reaches it.
+            line_passed = row is None and self._barrier_line_row >= stop_row - 30
+            boom_close = self._lidar.front_min < 0.42
+            if (
+                self._barrier_line
+                and not line_at_bumper
+                and not line_passed
+                and not boom_close
+            ):
+                v, w = self._follow(0.05)
+                return self._camera_correct(v, w)
+            if self._barrier_line or boom_close:
+                # The stop line is a known place on the barrier lane. Reset the
+                # drifted pose so the turn onto the finish straight stays on the road.
+                self._pose = (BARRIER_STOP_AXLE_X, 0.86, math.pi)
+                self._path.reset_near(BARRIER_STOP_AXLE_X, 0.86)
                 self._barrier_phase = 'wait'
                 self.get_logger().info(
-                    f'TRIAL barrier STOP axle_x={x:.3f} closed={closed} line={line_seen}'
+                    f'TRIAL barrier STOP axle_x={x:.3f} closed={closed} '
+                    f'line={row} front={self._lidar.front_min:.2f}'
                 )
                 return 0.0, 0.0
-            return self._follow(0.08)
+            v, w = self._follow(0.08)
+            return self._camera_correct(v, w)
 
         if self._barrier_phase == 'wait':
             if not closed:
@@ -526,11 +962,11 @@ class MissionNode(Node):
 def _vision_defaults() -> dict:
     return {
         'target_x_frac': 0.50,
-        'roi_top_frac': 0.42,
-        'roi_bottom_frac': 0.92,
+        'roi_top_frac': 0.44,
+        'roi_bottom_frac': 0.76,
         'zone_top_frac': 0.42,
         'zone_bottom_frac': 0.95,
-        'lane_rows': 9,
+        'lane_rows': 12,
         'default_half_width_px': 100.0,
         'stop_line_ratio': 0.03,
         'white_h_low': 0, 'white_h_high': 179,

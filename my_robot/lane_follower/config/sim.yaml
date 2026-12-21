@@ -9,14 +9,17 @@ lane_follower:
 
     cruise_speed: 0.16
     max_w: 1.15
-    lane_kp: 1.35
+    lane_kp: 0.45
+    brake_stop_row: 400
+    barrier_stop_row: 450
+    park_look_split_px: 320.0
     lane_kd: 0.12
     lane_ema: 0.35
     w_slew: 0.08
     target_x_frac: 0.50
 
-    roi_top_frac: 0.42
-    roi_bottom_frac: 0.92
+    roi_top_frac: 0.44
+    roi_bottom_frac: 0.76
     zone_top_frac: 0.42
     zone_bottom_frac: 0.95
     lane_rows: 9
