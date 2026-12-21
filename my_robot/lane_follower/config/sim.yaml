@@ -7,7 +7,7 @@ lane_follower:
     publish_rate_hz: 20.0
     image_timeout_s: 1.5
 
-    cruise_speed: 0.14
+    cruise_speed: 0.16
     max_w: 1.15
     lane_kp: 1.35
     lane_kd: 0.12
