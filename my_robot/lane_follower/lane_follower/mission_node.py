@@ -526,7 +526,16 @@ class MissionNode(Node):
             self.get_logger().info('TRIAL bumps_zigzag DONE')
 
         v, w = self._follow(speed)
-        if self._parking_closed() and self._construct_free and x > CONSTRUCT_X[-1] - 0.28 and y > 3.05:
+        # The fixed offset is for block 3 after the other blocks are passed.
+        # A parking skip can happen before that, and the later blocks need the
+        # live lidar side. Holding the first free side pins the car on block 2.
+        if (
+            self._parking_closed()
+            and self._construct_passed >= 3
+            and self._construct_free
+            and x > CONSTRUCT_X[-1] - 0.28
+            and y > 3.05
+        ):
             # Block 3 is still beside the lane. Offset only while it is close,
             # then let the camera bring the car back to the lane center.
             if self._lidar.front_min < 0.80:
