@@ -24,6 +24,7 @@ setup(
     entry_points={
         'console_scripts': [
             'lane_follower = lane_follower.mission_node:main',
+            'robot_check = lane_follower.robot_check:main',
         ],
     },
 )

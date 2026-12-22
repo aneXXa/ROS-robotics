@@ -133,6 +133,12 @@ ros2 launch lane_follower lane_follower_real.launch.py start_trial:=barrier
 
 Допустимые имена: `traffic_light`, `accel_brake`, `bumps_zigzag`, `construction`, `parking`, `barrier`, `finish`. Пропущенные испытания нода не едет и назад не возвращается. Парковка по-прежнему включает свой заезд в бокс и выезд задним ходом, если старт не позже `parking`.
 
+Отдельная проверка робота не входит в миссию и не запускается через `start_trial`:
+
+```bash
+ros2 launch lane_follower robot_check.launch.py
+```
+
 На реальной трассе светофор и шлагбаум переключает судья, а не `sim_track_control`. Пороги камеры в коде сняты с симулятора; на реальной камере их может понадобиться поправить после первого кадра.
 
 ## Управление трассой в симуляторе
