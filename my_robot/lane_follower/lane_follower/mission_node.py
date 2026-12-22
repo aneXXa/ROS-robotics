@@ -80,6 +80,7 @@ class MissionNode(Node):
         self._construct_side: Optional[str] = None
         self._construct_free: Optional[str] = None
         self._park_phase = 'seek'
+        self._park_look_due = False
         self._park_free: Optional[str] = None
         self._park_seen = 0
         self._park_look_votes: list[float] = []
@@ -239,14 +240,6 @@ class MissionNode(Node):
 
         if not self._brake_done:
             return self._brake(x)
-        # If the first pass never had a clear look, come back after the blocks.
-        if (
-            self._construct_passed >= 3
-            and self._park_free is None
-            and self._park_phase == 'seek'
-            and y > 3.05
-        ):
-            self._park_phase = 'back'
         # Look for the free bay only when no construction block is close ahead.
         # The look used to start inside the block gap and skip the lidar offset.
         looking = self._park_phase in ('look', 'return', 'rejoin')
@@ -258,9 +251,14 @@ class MissionNode(Node):
             and self._lap_progress > 150
             and self._lidar.front_min > 0.60
         )
+        if early_look:
+            # Stay in the look until the marker is read. The window is short,
+            # and the construction offset leaves the heading off west.
+            self._park_look_due = True
         if not self._park_done and (
             looking
             or early_look
+            or self._park_look_due
             or self._park_phase not in ('seek', 'seen')
             or self._park_free is not None
             or self._near_parking(x, y)
@@ -469,13 +467,24 @@ class MissionNode(Node):
                 # from west of the bays can pin the car on a north block.
                 self._park_phase = 'approach'
                 return 0.0, 0.0
-            centered = abs(y - PARK_ROAD_Y) < 0.08 and abs(wrap_pi(math.pi - yaw)) < 0.20
+            # The look pose faces the bays. Do not wait for a west heading:
+            # the construction offset leaves yaw outside the old 0.20 rad gate,
+            # the car drives out of the look window, and the later return
+            # crosses the blocks eastbound.
+            on_road = abs(y - PARK_ROAD_Y) < 0.14
             clear = self._lidar.front_min > 0.60
-            if not centered or not clear or not (0.85 < x < 1.18):
+            in_window = 0.85 < x < 1.18
+            if not self._park_look_due and not in_window:
                 if self._in_construction(x, y):
                     v, w = self._follow(0.08)
                     return self._construction(x, y, yaw, v, w)
                 return self._camera_correct(*self._follow(0.08))
+            if not on_road or not clear:
+                if self._in_construction(x, y) or not clear:
+                    v, w = self._follow(0.08)
+                    return self._construction(x, y, yaw, v, w)
+                return self._camera_correct(*self._follow(0.08))
+            self._park_look_due = False
             self._park_phase = 'look'
             self._park_look_votes = []
             self._park_look_seq = self._image_seq
