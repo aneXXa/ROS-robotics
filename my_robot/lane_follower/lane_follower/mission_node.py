@@ -13,11 +13,13 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Image, Imu, LaserScan
+from std_msgs.msg import String
 
 from lane_follower.centerline import WAYPOINTS
 from lane_follower.geom import Pose, clamp, wrap_pi, yaw_from_quat
 from lane_follower.lidar import LidarOut, analyze_scan
 from lane_follower.path_follow import PathFollower
+from lane_follower.skip_trial import TRIAL_ORDER, parse_skip_request
 from lane_follower.vision import Vision, VisionOut, real_traffic_light
 
 # Odometry frame: spawn (-1.42, -1.74) maps to (0, 0), yaw 0, +x east.
@@ -41,15 +43,6 @@ FINISH_STOP_X = 0.26
 # Index is the matching centerline point. The finish index is on the last straight,
 # because the path returns to the start line and a nearest-point search would
 # otherwise pick the beginning of the lap.
-TRIAL_ORDER = (
-    'traffic_light',
-    'accel_brake',
-    'bumps_zigzag',
-    'construction',
-    'parking',
-    'barrier',
-    'finish',
-)
 TRIAL_STARTS = {
     'accel_brake': (0.00, 0.00, 0.0, 0),
     'bumps_zigzag': (3.52, 0.70, math.pi / 2.0, 73),
@@ -144,6 +137,9 @@ class MissionNode(Node):
         self._park_exit_seq = -1
         self._park_exit_seen = False
         self._park_done = False
+        # Live skip of parking. Kept apart from _park_done so a skip before the
+        # bays does not turn on the post-parking slip hold.
+        self._park_skipped = False
         self._park_marker_fwd = None
         self._barrier_phase = 'approach'
         self._barrier_line = False
@@ -163,6 +159,8 @@ class MissionNode(Node):
         self.create_subscription(Odometry, '/odom', self._on_odom, 10)
         self.create_subscription(Imu, '/imu', self._on_imu, qos_profile_sensor_data)
         self.create_subscription(LaserScan, '/scan', self._on_scan, qos_profile_sensor_data)
+        # Second terminal: ros2 topic pub --once /skip_trial std_msgs/msg/String
+        self.create_subscription(String, '/skip_trial', self._on_skip_trial, 10)
         rate = float(self.get_parameter('publish_rate_hz').value)
         self.create_timer(1.0 / max(rate, 1.0), self._on_timer)
         if self._start_trial == 'traffic_light':
@@ -173,6 +171,11 @@ class MissionNode(Node):
         elif self._start_trial:
             self.get_logger().info(
                 f'mission: start at {self._start_trial}; earlier trials are skipped'
+            )
+        if self._start_trial:
+            self.get_logger().info(
+                'mission: skip the current or a named trial on /skip_trial '
+                '(std_msgs/msg/String)'
             )
 
     def _now(self) -> float:
@@ -287,6 +290,114 @@ class MissionNode(Node):
         if start_at > TRIAL_ORDER.index('barrier'):
             self._barrier_done = True
 
+    def _parking_closed(self) -> bool:
+        """Parking is finished or was skipped. The maneuver must not run."""
+        return self._park_done or self._park_skipped
+
+    def _parking_active(self) -> bool:
+        if self._parking_closed():
+            return False
+        return (
+            self._park_phase != 'seek'
+            or self._park_look_due
+            or self._park_free is not None
+        )
+
+    def _trial_done(self, name: str) -> bool:
+        if name == 'traffic_light':
+            return self._phase != 'wait_light'
+        if name == 'accel_brake':
+            return self._brake_done
+        if name == 'bumps_zigzag':
+            return 'zigzag' in self._bumps
+        if name == 'construction':
+            return self._construct_passed >= 3
+        if name == 'parking':
+            return self._parking_closed()
+        if name == 'barrier':
+            return self._barrier_done
+        if name == 'finish':
+            return self._phase == 'done'
+        return False
+
+    def _current_trial(self) -> Optional[str]:
+        if self._phase == 'done':
+            return None
+        if self._phase == 'wait_light':
+            return 'traffic_light'
+        if not self._brake_done:
+            return 'accel_brake'
+        # The bay look starts on the construction straight, before every block
+        # is counted. Once that look has begun, the current trial is parking.
+        if self._parking_active():
+            return 'parking'
+        if 'zigzag' not in self._bumps:
+            return 'bumps_zigzag'
+        if self._construct_passed < 3:
+            return 'construction'
+        if not self._parking_closed():
+            return 'parking'
+        if not self._barrier_done:
+            return 'barrier'
+        return 'finish'
+
+    def _on_skip_trial(self, msg: String) -> None:
+        raw = '' if msg.data is None else str(msg.data)
+        if not self._start_trial:
+            self.get_logger().warning(
+                f'SKIP ignored: mission is stopped, request {raw!r}'
+            )
+            return
+        if self._phase == 'done':
+            self.get_logger().info(f'SKIP ignored: mission already complete, request {raw!r}')
+            return
+        requested = parse_skip_request(raw)
+        if requested is None:
+            self.get_logger().warning(f'SKIP ignored: unknown trial {raw.strip()!r}')
+            return
+        if requested == 'current':
+            name = self._current_trial()
+            if name is None:
+                self.get_logger().info('SKIP ignored: no current trial')
+                return
+        else:
+            name = requested
+        if name == 'finish' and self._current_trial() != 'finish':
+            self.get_logger().info('SKIP ignored: finish is not the current trial')
+            return
+        if self._trial_done(name):
+            self.get_logger().info(f'SKIP ignored: {name} already done')
+            return
+        self._skip_trial(name)
+
+    def _skip_trial(self, name: str) -> None:
+        """Mark one trial done and keep driving the road. Do not reverse or teleport."""
+        if name == 'traffic_light':
+            self._phase = 'run'
+        elif name == 'accel_brake':
+            self._brake_done = True
+            self._brake_hold_t = None
+        elif name == 'bumps_zigzag':
+            self._bumps.update((1, 2, 'zigzag'))
+        elif name == 'construction':
+            self._construct_passed = 3
+        elif name == 'parking':
+            # Drop any look or bay maneuver. Stay on the road and do not reverse.
+            self._park_skipped = True
+            self._park_look_due = False
+            self._park_phase = 'seek'
+            self._park_free = None
+            self._park_look_votes = []
+            self._park_hold_t = None
+            self._park_rejoin_t = None
+        elif name == 'barrier':
+            self._barrier_done = True
+            self._barrier_phase = 'approach'
+        elif name == 'finish':
+            self._phase = 'done'
+            self.get_logger().info('MISSION COMPLETE')
+        self.get_logger().info(f'SKIP trial={name}')
+
     def _apply_skipped_start(self) -> bool:
         """Place the known pose at the chosen trial. The robot itself is not moved."""
         if self._start_ready:
@@ -353,7 +464,8 @@ class MissionNode(Node):
         # The look used to start inside the block gap and skip the lidar offset.
         looking = self._park_phase in ('look', 'return', 'rejoin')
         early_look = (
-            self._park_phase == 'seek'
+            not self._parking_closed()
+            and self._park_phase == 'seek'
             and self._park_free is None
             and y > 3.15
             and 0.85 < x < 1.18
@@ -364,7 +476,7 @@ class MissionNode(Node):
             # Stay in the look until the marker is read. The window is short,
             # and the construction offset leaves the heading off west.
             self._park_look_due = True
-        if not self._park_done and (
+        if not self._parking_closed() and (
             looking
             or early_look
             or self._park_look_due
@@ -414,7 +526,7 @@ class MissionNode(Node):
             self.get_logger().info('TRIAL bumps_zigzag DONE')
 
         v, w = self._follow(speed)
-        if self._park_done and self._construct_free and x > CONSTRUCT_X[-1] - 0.28 and y > 3.05:
+        if self._parking_closed() and self._construct_free and x > CONSTRUCT_X[-1] - 0.28 and y > 3.05:
             # Block 3 is still beside the lane. Offset only while it is close,
             # then let the camera bring the car back to the lane center.
             if self._lidar.front_min < 0.80:
@@ -434,6 +546,7 @@ class MissionNode(Node):
         # moves the lane center, and then the path turn is allowed.
         if (
             self._park_done
+            and not self._park_skipped
             and not self._barrier_done
             and abs(yaw) < 0.30
             and 1.55 < y < 2.05
@@ -548,7 +661,7 @@ class MissionNode(Node):
     def _near_parking(self, x: float, y: float) -> bool:
         # Bays sit beside the construction straight, so parking starts only after all three blocks.
         return (
-            (not self._park_done)
+            (not self._parking_closed())
             and self._park_free is not None
             and self._construct_passed >= 3
             and x < 0.18
@@ -1003,7 +1116,7 @@ class MissionNode(Node):
     def _near_barrier(self, x: float, y: float) -> bool:
         # Barrier straight is westbound at odom y ~= 0.86. The east straight is excluded by x.
         return (
-            self._park_done
+            self._parking_closed()
             and 0.62 < y < 1.12
             and x < 1.40
             and self._lap_progress > 280
