@@ -18,6 +18,7 @@ from std_msgs.msg import String
 from lane_follower.centerline import WAYPOINTS
 from lane_follower.geom import Pose, clamp, wrap_pi, yaw_from_quat
 from lane_follower.lidar import LidarOut, analyze_scan
+from lane_follower.ned_yaw import mission_yaw_from_imu
 from lane_follower.path_follow import PathFollower
 from lane_follower.skip_trial import TRIAL_ORDER, parse_skip_request
 from lane_follower.vision import Vision, VisionOut, real_traffic_light
@@ -89,6 +90,10 @@ class MissionNode(Node):
         self._pose: Optional[Pose] = None
         self._raw_odom: Optional[Pose] = None
         self._imu_yaw: Optional[float] = None
+        self._imu_heading0: Optional[float] = None
+        self._align_trial_yaw: Optional[float] = None
+        self._fallback_odom_yaw0: Optional[float] = None
+        self._odom_fallback_logged = False
         self._slip_travel = 0.0
         self._slip_front0: Optional[float] = None
         self._slip_hold = False
@@ -181,19 +186,70 @@ class MissionNode(Node):
     def _now(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
 
-    def _on_imu(self, msg: Imu) -> None:
+    def _imu_heading(self, msg: Imu) -> float:
         q = msg.orientation
+        # Simulation /imu stays the ROS yaw. base_link_ned is converted first.
+        yaw = mission_yaw_from_imu(
+            str(msg.header.frame_id),
+            float(q.x),
+            float(q.y),
+            float(q.z),
+            float(q.w),
+        )
+        if self._profile == 'real':
+            # The placed start heading is yaw 0, including after the relay remap.
+            if self._imu_heading0 is None:
+                self._imu_heading0 = yaw
+            yaw = wrap_pi(yaw - self._imu_heading0)
+        return yaw
+
+    def _on_imu(self, msg: Imu) -> None:
+        if float(msg.orientation_covariance[0]) < 0.0 and str(msg.header.frame_id) == 'base_link_ned':
+            return
+        yaw = self._imu_heading(msg)
+        if self._align_trial_yaw is not None:
+            self._yaw_offset = wrap_pi(self._align_trial_yaw - yaw)
+            self._align_trial_yaw = None
         # Planar yaw from the IMU quaternion. Spawn heading is yaw 0.
-        siny = 2.0 * (float(q.w) * float(q.z) + float(q.x) * float(q.y))
-        cosy = 1.0 - 2.0 * (float(q.y) * float(q.y) + float(q.z) * float(q.z))
-        self._imu_yaw = wrap_pi(math.atan2(siny, cosy) + self._yaw_offset)
+        self._imu_yaw = wrap_pi(yaw + self._yaw_offset)
         if self._pose is not None:
             self._pose = (self._pose[0], self._pose[1], self._imu_yaw)
+
+    def _skipped_start_waiting_for_imu(self) -> bool:
+        return (
+            self._start_ready
+            and self._start_trial not in ('', 'traffic_light')
+            and self._imu_yaw is None
+        )
 
     def _on_odom(self, msg: Odometry) -> None:
         p = msg.pose.pose.position
         q = msg.pose.pose.orientation
         raw = (float(p.x), float(p.y), yaw_from_quat(float(q.z), float(q.w)))
+        # A skipped start rewrites the pose. Raw /odom must not replace it on the
+        # next sample when the converted IMU yaw is still missing.
+        if self._skipped_start_waiting_for_imu() and self._pose is not None:
+            if not self._odom_fallback_logged:
+                self.get_logger().warning(
+                    'start_trial pose held: /imu yaw missing; '
+                    'using odometry yaw as fallback'
+                )
+                self._odom_fallback_logged = True
+            if self._raw_odom is None or self._fallback_odom_yaw0 is None:
+                self._raw_odom = raw
+                self._fallback_odom_yaw0 = raw[2]
+                return
+            dx = raw[0] - self._raw_odom[0]
+            dy = raw[1] - self._raw_odom[1]
+            prev_yaw = self._raw_odom[2]
+            fwd = math.cos(prev_yaw) * dx + math.sin(prev_yaw) * dy
+            left = -math.sin(prev_yaw) * dx + math.cos(prev_yaw) * dy
+            yaw = wrap_pi(self._pose[2] + wrap_pi(raw[2] - self._raw_odom[2]))
+            x = self._pose[0] + math.cos(yaw) * fwd - math.sin(yaw) * left
+            y = self._pose[1] + math.sin(yaw) * fwd + math.cos(yaw) * left
+            self._pose = (x, y, yaw)
+            self._raw_odom = raw
+            return
         # Wheel odometry yaw drifts on the bumps. Integrate wheel travel with IMU yaw.
         if self._raw_odom is None or self._pose is None or self._imu_yaw is None:
             self._raw_odom = raw
@@ -411,6 +467,11 @@ class MissionNode(Node):
         yaw_now = self._pose[2] if self._imu_yaw is None else self._imu_yaw
         # The first heading is the direction the operator set. Map it to the trial heading.
         self._yaw_offset = wrap_pi(trial_yaw - yaw_now)
+        if self._imu_yaw is None:
+            self._align_trial_yaw = trial_yaw
+            self._fallback_odom_yaw0 = None if self._raw_odom is None else self._raw_odom[2]
+        else:
+            self._align_trial_yaw = None
         self._imu_yaw = trial_yaw if self._imu_yaw is not None else None
         self._pose = (trial_x, trial_y, trial_yaw)
         self._path.set_progress(trial_index)

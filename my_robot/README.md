@@ -117,7 +117,7 @@ ros2 run referee_console sim_track_control gate open
 
 `lane_follower.launch.py` читает `config/sim.yaml` и ставит `use_sim_time:=true`.
 
-Реальный робот на ROS 2 Lyrical. Этот репозиторий не поднимает драйверы робота. До запуска миссии должны быть топики `/camera/image_raw`, `/scan`, `/imu` с ориентацией, `/odom`, и робот должен принимать `geometry_msgs/msg/TwistStamped` на `/cmd_vel`. Поставьте робота на линию старта носом вдоль трассы и обнулите одометрию в этой позе: миссия считает старт началом координат, курс 0.
+Реальный робот на ROS 2 Lyrical. Этот репозиторий не поднимает драйверы робота. До запуска миссии должны быть топики `/camera/image_raw`, `/scan`, `/ap/imu/experimental/data`, `/odom`, и робот должен принимать `geometry_msgs/msg/TwistStamped` на `/cmd_vel`. `lane_follower_real.launch.py` переводит курс из `base_link_ned` в `/imu`. Поставьте робота на линию старта носом вдоль трассы и обнулите одометрию в этой позе: миссия считает старт началом координат, курс 0.
 
 ```bash
 source /opt/ros/lyrical/setup.bash

@@ -14,6 +14,7 @@ from rclpy.qos import qos_profile_sensor_data
 from sensor_msgs.msg import Imu
 
 from lane_follower.geom import clamp, wrap_pi, yaw_from_quat
+from lane_follower.ned_yaw import mission_yaw_from_imu
 
 STRAIGHT_S = 30.0
 DRIVE_SPEED = 0.08
@@ -50,9 +51,14 @@ class RobotCheck(Node):
 
     def _on_imu(self, msg: Imu) -> None:
         q = msg.orientation
-        siny = 2.0 * (float(q.w) * float(q.z) + float(q.x) * float(q.y))
-        cosy = 1.0 - 2.0 * (float(q.y) * float(q.y) + float(q.z) * float(q.z))
-        self._yaw = math.atan2(siny, cosy)
+        # Simulation /imu stays the ROS yaw. base_link_ned is converted first.
+        self._yaw = mission_yaw_from_imu(
+            str(msg.header.frame_id),
+            float(q.x),
+            float(q.y),
+            float(q.z),
+            float(q.w),
+        )
 
     def _on_odom(self, msg: Odometry) -> None:
         if self._yaw is not None:
