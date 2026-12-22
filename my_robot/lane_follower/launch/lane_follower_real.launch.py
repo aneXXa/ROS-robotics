@@ -27,4 +27,10 @@ def generate_launch_description():
                 },
             ],
         ),
+        Node(
+            package='lane_follower',
+            executable='ned_imu',
+            name='ned_imu',
+            output='screen',
+        ),
     ])

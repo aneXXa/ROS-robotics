@@ -117,7 +117,7 @@ ros2 run referee_console sim_track_control gate open
 
 `lane_follower.launch.py` читает `config/sim.yaml` и ставит `use_sim_time:=true`.
 
-Реальный робот на ROS 2 Lyrical. Этот репозиторий не поднимает драйверы робота. До запуска миссии должны быть топики `/camera/image_raw`, `/scan`, `/imu` с ориентацией, `/odom`, и робот должен принимать `geometry_msgs/msg/TwistStamped` на `/cmd_vel`. Поставьте робота на линию старта носом вдоль трассы и обнулите одометрию в этой позе: миссия считает старт началом координат, курс 0.
+Реальный робот на ROS 2 Lyrical. Этот репозиторий не поднимает драйверы робота. До запуска миссии должны быть топики `/camera/image_raw`, `/scan`, `/ap/imu/experimental/data`, `/odom`, и робот должен принимать `geometry_msgs/msg/TwistStamped` на `/cmd_vel`. `lane_follower_real.launch.py` переводит курс из `base_link_ned` в `/imu`. Поставьте робота на линию старта носом вдоль трассы и обнулите одометрию в этой позе: миссия считает старт началом координат, курс 0.
 
 ```bash
 source /opt/ros/lyrical/setup.bash
@@ -132,6 +132,21 @@ ros2 launch lane_follower lane_follower_real.launch.py start_trial:=barrier
 ```
 
 Допустимые имена: `traffic_light`, `accel_brake`, `bumps_zigzag`, `construction`, `parking`, `barrier`, `finish`. Пропущенные испытания нода не едет и назад не возвращается. Парковка по-прежнему включает свой заезд в бокс и выезд задним ходом, если старт не позже `parking`.
+
+Пока миссия уже едет, испытание можно пропустить из второго терминала. Пустая строка или `current` пропускает текущее испытание. Имя пропускает названное испытание. Нода помечает его выполненным, остаётся на дороге и едет к следующему. Назад, чтобы повторить пропущенное, она не едет. Пропуск `parking` не начинает осмотр бокса, заезд и выезд задним ходом. Неизвестное имя игнорируется, в логе будет `SKIP ignored: unknown trial`.
+
+```bash
+source /opt/ros/lyrical/setup.bash
+source install/setup.bash
+# Тот же ROS_DOMAIN_ID, что у запуска миссии. Сам launch домен не задаёт.
+# На роботе база уже работала с ROS_DOMAIN_ID=23.
+export ROS_DOMAIN_ID=23
+ros2 topic pub --once --wait-matching-subscriptions 1 /skip_trial std_msgs/msg/String "{data: current}"
+ros2 topic pub --once --wait-matching-subscriptions 1 /skip_trial std_msgs/msg/String "{data: traffic_light}"
+ros2 topic pub --once --wait-matching-subscriptions 1 /skip_trial std_msgs/msg/String "{data: parking}"
+```
+
+В симуляции та же команда `/skip_trial` работает, пока запущен `lane_follower.launch.py`. `ROS_DOMAIN_ID` нужен только если его уже выставили для симулятора.
 
 Отдельная проверка робота не входит в миссию и не запускается через `start_trial`:
 
