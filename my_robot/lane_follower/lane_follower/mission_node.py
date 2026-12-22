@@ -36,6 +36,29 @@ PARK_BAY_X = {'left': 0.20, 'right': 0.74}  # left/right looking from the road t
 BARRIER_STOP_AXLE_X = 0.90
 FINISH_STOP_X = 0.26
 
+# Named starts for a real check. The operator places the robot at that trial.
+# Pose is the odometry-frame start of the trial, nose along the driving direction.
+# Index is the matching centerline point. The finish index is on the last straight,
+# because the path returns to the start line and a nearest-point search would
+# otherwise pick the beginning of the lap.
+TRIAL_ORDER = (
+    'traffic_light',
+    'accel_brake',
+    'bumps_zigzag',
+    'construction',
+    'parking',
+    'barrier',
+    'finish',
+)
+TRIAL_STARTS = {
+    'accel_brake': (0.00, 0.00, 0.0, 0),
+    'bumps_zigzag': (3.52, 0.70, math.pi / 2.0, 73),
+    'construction': (1.70, 3.46, math.pi, 155),
+    'parking': (1.00, 3.46, math.pi, 168),
+    'barrier': (1.25, 0.86, math.pi, 312),
+    'finish': (-0.16, 0.00, 0.0, 365),
+}
+
 
 class MissionNode(Node):
     def __init__(self) -> None:
@@ -52,6 +75,7 @@ class MissionNode(Node):
         self.declare_parameter('vision_profile', 'sim')
         self.declare_parameter('start_on_green', False)
         self.declare_parameter('scale_rows_to_image', False)
+        self.declare_parameter('start_trial', 'traffic_light')
         for key, value in _vision_defaults().items():
             self.declare_parameter(key, value)
 
@@ -84,7 +108,16 @@ class MissionNode(Node):
             0.0, False, 0.0, 0.0, False, None, None, False, None, None, 0.0, None, False, 0.0, 0.0
         )
 
-        self._phase = 'wait_light'
+        self._start_trial = str(self.get_parameter('start_trial').value)
+        self._start_ready = self._start_trial == 'traffic_light'
+        self._yaw_offset = 0.0
+        if self._start_trial not in TRIAL_ORDER:
+            self.get_logger().error(
+                f'unknown start_trial {self._start_trial!r}; staying stopped'
+            )
+            self._start_trial = ''
+            self._start_ready = False
+        self._phase = 'wait_light' if self._start_trial == 'traffic_light' else 'run'
         self._light_votes = 0
         self._saw_stop_light = False
         self._brake_hold_t: Optional[float] = None
@@ -120,6 +153,8 @@ class MissionNode(Node):
         self._finish_crossed = False
         self._finish_hold_t: Optional[float] = None
         self._lap_progress = 0
+        if self._start_trial and self._start_trial != 'traffic_light':
+            self._prepare_skipped_trials(self._start_trial)
 
         cmd_t = str(self.get_parameter('cmd_vel_topic').value)
         img_t = str(self.get_parameter('image_topic').value)
@@ -130,10 +165,15 @@ class MissionNode(Node):
         self.create_subscription(LaserScan, '/scan', self._on_scan, qos_profile_sensor_data)
         rate = float(self.get_parameter('publish_rate_hz').value)
         self.create_timer(1.0 / max(rate, 1.0), self._on_timer)
-        self.get_logger().info(
-            'mission: wait for green, then centerline travel with brake, bumps, '
-            'construction, parking, barrier, and finish'
-        )
+        if self._start_trial == 'traffic_light':
+            self.get_logger().info(
+                'mission: wait for green, then centerline travel with brake, bumps, '
+                'construction, parking, barrier, and finish'
+            )
+        elif self._start_trial:
+            self.get_logger().info(
+                f'mission: start at {self._start_trial}; earlier trials are skipped'
+            )
 
     def _now(self) -> float:
         return self.get_clock().now().nanoseconds * 1e-9
@@ -143,7 +183,7 @@ class MissionNode(Node):
         # Planar yaw from the IMU quaternion. Spawn heading is yaw 0.
         siny = 2.0 * (float(q.w) * float(q.z) + float(q.x) * float(q.y))
         cosy = 1.0 - 2.0 * (float(q.y) * float(q.y) + float(q.z) * float(q.z))
-        self._imu_yaw = math.atan2(siny, cosy)
+        self._imu_yaw = wrap_pi(math.atan2(siny, cosy) + self._yaw_offset)
         if self._pose is not None:
             self._pose = (self._pose[0], self._pose[1], self._imu_yaw)
 
@@ -233,8 +273,49 @@ class MissionNode(Node):
         x, y, yaw = self._pose
         return self._path.command(x, y, yaw, speed)
 
+    def _prepare_skipped_trials(self, start_trial: str) -> None:
+        """Mark every trial before start_trial as already done. Do not drive them."""
+        start_at = TRIAL_ORDER.index(start_trial)
+        if start_at > TRIAL_ORDER.index('accel_brake'):
+            self._brake_done = True
+        if start_at > TRIAL_ORDER.index('bumps_zigzag'):
+            self._bumps = {1, 2, 'zigzag'}
+        if start_at > TRIAL_ORDER.index('construction'):
+            self._construct_passed = 3
+        if start_at > TRIAL_ORDER.index('parking'):
+            self._park_done = True
+        if start_at > TRIAL_ORDER.index('barrier'):
+            self._barrier_done = True
+
+    def _apply_skipped_start(self) -> bool:
+        """Place the known pose at the chosen trial. The robot itself is not moved."""
+        if self._start_ready:
+            return True
+        if not self._start_trial or self._pose is None:
+            return False
+        spec = TRIAL_STARTS.get(self._start_trial)
+        if spec is None:
+            return False
+        trial_x, trial_y, trial_yaw, trial_index = spec
+        yaw_now = self._pose[2] if self._imu_yaw is None else self._imu_yaw
+        # The first heading is the direction the operator set. Map it to the trial heading.
+        self._yaw_offset = wrap_pi(trial_yaw - yaw_now)
+        self._imu_yaw = trial_yaw if self._imu_yaw is not None else None
+        self._pose = (trial_x, trial_y, trial_yaw)
+        self._path.set_progress(trial_index)
+        self._lap_progress = trial_index
+        self._start_ready = True
+        self.get_logger().info(
+            f'SKIP start_trial={self._start_trial} '
+            f'x={trial_x:.2f} y={trial_y:.2f} yaw={trial_yaw:.2f}'
+        )
+        return True
+
     def _on_timer(self) -> None:
         if self._image is None or self._pose is None:
+            return
+        if not self._apply_skipped_start():
+            self._pub_cmd(0.0, 0.0)
             return
         light = getattr(self, '_light', None)
         if self._phase == 'wait_light':

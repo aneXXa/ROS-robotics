@@ -14,6 +14,7 @@ def generate_launch_description():
     return LaunchDescription([
         DeclareLaunchArgument('params_file', default_value=default_params),
         DeclareLaunchArgument('use_sim_time', default_value='true'),
+        DeclareLaunchArgument('start_trial', default_value='traffic_light'),
         Node(
             package='lane_follower',
             executable='lane_follower',
@@ -21,7 +22,10 @@ def generate_launch_description():
             output='screen',
             parameters=[
                 LaunchConfiguration('params_file'),
-                {'use_sim_time': LaunchConfiguration('use_sim_time')},
+                {
+                    'use_sim_time': LaunchConfiguration('use_sim_time'),
+                    'start_trial': LaunchConfiguration('start_trial'),
+                },
             ],
         ),
     ])

@@ -14,6 +14,7 @@ lane_follower:
     vision_profile: real
     start_on_green: true
     scale_rows_to_image: true
+    start_trial: traffic_light
 
     # Indoor start frame: yellow is left, white is right. The near white line
     # is dimmer than the simulator paint, and the lower band of the frame is dark.
