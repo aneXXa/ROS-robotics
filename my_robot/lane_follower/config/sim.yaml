@@ -22,7 +22,10 @@ lane_follower:
     roi_bottom_frac: 0.76
     zone_top_frac: 0.42
     zone_bottom_frac: 0.95
-    lane_rows: 9
+    vision_profile: sim
+    start_on_green: false
+    scale_rows_to_image: false
+    lane_rows: 12
     default_half_width_px: 100.0
     stop_line_ratio: 0.03
 

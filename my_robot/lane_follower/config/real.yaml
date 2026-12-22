@@ -11,3 +11,41 @@ lane_follower:
     brake_stop_row: 400
     barrier_stop_row: 450
     park_look_split_px: 320.0
+    vision_profile: real
+    start_on_green: true
+    scale_rows_to_image: true
+
+    # Indoor start frame: yellow is left, white is right. The near white line
+    # is dimmer than the simulator paint, and the lower band of the frame is dark.
+    target_x_frac: 0.50
+    roi_top_frac: 0.45
+    roi_bottom_frac: 0.64
+    zone_top_frac: 0.42
+    zone_bottom_frac: 0.72
+    lane_rows: 12
+    default_half_width_px: 100.0
+
+    white_h_low: 0
+    white_h_high: 179
+    white_s_low: 0
+    white_s_high: 50
+    white_v_low: 148
+    white_v_high: 255
+    yellow_h_low: 8
+    yellow_h_high: 42
+    yellow_s_low: 26
+    yellow_s_high: 255
+    yellow_v_low: 70
+    yellow_v_high: 255
+    green_h_low: 35
+    green_h_high: 95
+    green_s_low: 45
+    green_s_high: 255
+    green_v_low: 35
+    green_v_high: 255
+    brake_h_low: 5
+    brake_h_high: 30
+    brake_s_low: 30
+    brake_s_high: 220
+    brake_v_low: 15
+    brake_v_high: 150
