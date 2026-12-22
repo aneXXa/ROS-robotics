@@ -19,6 +19,9 @@ class PathFollower:
     def reset_near(self, x: float, y: float) -> None:
         self.i = self._closest(x, y, 0, len(self.pts) - 1)
 
+    def set_progress(self, index: int) -> None:
+        self.i = max(0, min(int(index), len(self.pts) - 1))
+
     def progress(self) -> int:
         return self.i
 
