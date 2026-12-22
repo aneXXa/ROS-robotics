@@ -18,7 +18,7 @@ from lane_follower.centerline import WAYPOINTS
 from lane_follower.geom import Pose, clamp, wrap_pi, yaw_from_quat
 from lane_follower.lidar import LidarOut, analyze_scan
 from lane_follower.path_follow import PathFollower
-from lane_follower.vision import Vision, VisionOut
+from lane_follower.vision import Vision, VisionOut, real_traffic_light
 
 # Odometry frame: spawn (-1.42, -1.74) maps to (0, 0), yaw 0, +x east.
 BRAKE_STOP_X = 2.794
@@ -49,9 +49,25 @@ class MissionNode(Node):
         self.declare_parameter('brake_stop_row', 400)
         self.declare_parameter('barrier_stop_row', 450)
         self.declare_parameter('park_look_split_px', 320.0)
+        self.declare_parameter('vision_profile', 'sim')
+        self.declare_parameter('start_on_green', False)
+        self.declare_parameter('scale_rows_to_image', False)
+        for key, value in _vision_defaults().items():
+            self.declare_parameter(key, value)
 
         self._bridge = CvBridge()
-        self._vision = Vision(_vision_defaults())
+        vision_params = _vision_defaults()
+        for key in vision_params:
+            vision_params[key] = self.get_parameter(key).value
+        self._profile = str(self.get_parameter('vision_profile').value)
+        vision_params['vision_profile'] = self._profile
+        self._vision = Vision(vision_params)
+        self._start_on_green = bool(self.get_parameter('start_on_green').value)
+        self._scale_rows = bool(self.get_parameter('scale_rows_to_image').value)
+        self._brake_stop_row = int(self.get_parameter('brake_stop_row').value)
+        self._barrier_stop_row = int(self.get_parameter('barrier_stop_row').value)
+        self._park_split = float(self.get_parameter('park_look_split_px').value)
+        self._image_scaled = False
         self._path = PathFollower(WAYPOINTS, lookahead=0.22)
         self._pose: Optional[Pose] = None
         self._raw_odom: Optional[Pose] = None
@@ -188,8 +204,20 @@ class MissionNode(Node):
             return
         self._image = bgr
         self._image_seq += 1
+        if self._scale_rows and not self._image_scaled:
+            img_h, img_w = bgr.shape[:2]
+            # Row stops and the parking split were measured on a 640x480 frame.
+            if img_h > 0 and img_h != 480:
+                self._brake_stop_row = int(round(self._brake_stop_row * img_h / 480.0))
+                self._barrier_stop_row = int(round(self._barrier_stop_row * img_h / 480.0))
+            if img_w > 0 and img_w != 640:
+                self._park_split = self._park_split * img_w / 640.0
+            self._image_scaled = True
         self._vout = self._vision.process(bgr)
-        light = _traffic_light(bgr)
+        if self._profile == 'real':
+            light = real_traffic_light(bgr)
+        else:
+            light = _traffic_light(bgr)
         self._light = light
 
     def _pub_cmd(self, v: float, w: float) -> None:
@@ -213,7 +241,7 @@ class MissionNode(Node):
             if light in ('red', 'yellow'):
                 self._saw_stop_light = True
                 self._light_votes = 0
-            elif light == 'green' and self._saw_stop_light:
+            elif light == 'green' and (self._saw_stop_light or self._start_on_green):
                 self._light_votes += 1
             else:
                 self._light_votes = max(0, self._light_votes - 1)
@@ -348,6 +376,9 @@ class MissionNode(Node):
         # center is still the camera correction that keeps the wheel off the line.
         if self._vout.debug_center_x is None or self._vout.brake_far_row is not None:
             return v, w
+        # The real profile steers only when both lane edges were paired.
+        if self._profile == 'real' and not self._vout.lane_ok:
+            return v, w
         err = float(self._vout.lane_error)
         if abs(err) > 0.55:
             return v, w
@@ -369,7 +400,7 @@ class MissionNode(Node):
                 )
                 return 0.0, 0.0
             return 0.0, 0.0
-        stop_row = int(self.get_parameter('brake_stop_row').value)
+        stop_row = int(self._brake_stop_row)
         paint_at_bumper = far is not None and far >= stop_row
         paint_just_passed = (
             self._brake_seen and far is None and near < 0.08 and self._brake_near_prev > 0.25
@@ -517,7 +548,7 @@ class MissionNode(Node):
                 return 0.0, 0.0
             votes = sorted(self._park_look_votes)
             marker_cx = votes[len(votes) // 2]
-            split = float(self.get_parameter('park_look_split_px').value)
+            split = float(self._park_split)
             # At the look pose, the left-bay marker sits farther right in the image.
             occupied = 'left' if marker_cx >= split else 'right'
             self._park_free = 'right' if occupied == 'left' else 'left'
@@ -907,7 +938,7 @@ class MissionNode(Node):
             if row is not None:
                 self._barrier_line = True
                 self._barrier_line_row = max(self._barrier_line_row, int(row))
-            stop_row = int(self.get_parameter('barrier_stop_row').value)
+            stop_row = int(self._barrier_stop_row)
             line_at_bumper = row is not None and row >= stop_row
             # The bar leaves the frame just before the bumper reaches it.
             line_passed = row is None and self._barrier_line_row >= stop_row - 30
