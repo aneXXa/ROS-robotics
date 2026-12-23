@@ -17,7 +17,16 @@ from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from std_msgs.msg import Float32, Int32
 
-from autorace_delta.parking import ALIGNED, EXIT, HOLD, LOOK, NOT_PARKING
+from autorace_delta.parking import (
+    ALIGNED,
+    BAY_CHOSEN,
+    EXIT,
+    HOLD,
+    LOOK,
+    NOT_PARKING,
+    REJOIN,
+    TURN_IN,
+)
 
 # Positive angular error means turn left, so temporary yaw rate uses +kp * error.
 STEER_KP = 0.85
@@ -29,19 +38,22 @@ REVERSE = -0.06
 def section_from_world(x: float, y: float) -> int:
     """Rough AutoRace section from Gazebo world pose. Test-only."""
     # Spawn is (-1.42, -1.74). North road is about y=1.72.
+    # Flags: 6 BRICKS, 7 FREE_MOVE, 8 PARKING. Parking is never inferred from pose.
     if y > 1.45 and -1.35 < x < 0.45:
-        return 6  # BRICKS / construction straight; parking tests override this
+        return 6  # BRICKS
+    if y > 1.45 and x <= -1.35:
+        return 7  # FREE_MOVE after the blocks
     if y > 1.45:
         return 5
     if x > 1.70 and -1.40 < y < 1.40:
         return 4  # BUMPY_ROAD
     if x < -0.20 and -1.20 < y < 0.40:
-        return 11  # DOOR
+        return 10  # DOOR
     if y < -1.40 and x > 0.90:
         return 2  # BREAK
     if y < -1.40:
         return 3
-    return 8
+    return 9
 
 
 class TestOnlyHarness(Node):
@@ -102,18 +114,18 @@ class TestOnlyHarness(Node):
         if self._force >= 0:
             return self._force
         if self._mode == 'parking':
-            return 9
+            return 8
         if self._mode == 'bricks':
             return 6
         if self._mode == 'free':
             return 3
+        if self._mode == 'free_after_bricks':
+            return 7
         pose = self._gz_pose()
         if pose is None:
             return 3
-        flag = section_from_world(pose[0], pose[1])
-        if self._mode == 'parking_track' and flag == 6:
-            return 9
-        return flag
+        # Track mode keeps the pose flag. It does not turn BRICKS into PARKING.
+        return section_from_world(pose[0], pose[1])
 
     def _tick(self) -> None:
         section = self._section()
@@ -129,10 +141,13 @@ class TestOnlyHarness(Node):
             return
 
         v = CRUISE
-        if section in (2, 4, 6, 9, 11):
+        if section in (2, 4, 6, 8, 10):
             v = SLOW
-        if section == 9:
-            if self._park in (LOOK, ALIGNED, HOLD):
+        if section == 8:
+            # LOOK and the turn back need a stop so the bay view is taken in place.
+            # TURN_IN also stops: a forward arc from the road leaves the track.
+            # REJOIN only turns. Driving forward here sent the car back into a bay.
+            if self._park in (LOOK, BAY_CHOSEN, ALIGNED, TURN_IN, HOLD, REJOIN):
                 v = 0.0
             elif self._park == EXIT:
                 v = REVERSE

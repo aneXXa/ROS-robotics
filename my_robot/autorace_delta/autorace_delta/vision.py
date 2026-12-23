@@ -44,6 +44,9 @@ class VisionDebug:
     yellow_agrees: Optional[bool]
     marker_cx: Optional[float]
     bay_blue_left: float
+    bay_blue_bottom: float
+    bay_blue_center: float
+    bay_blue_cx: Optional[float]
     reason: str
 
 
@@ -209,6 +212,34 @@ class DeltaVision:
             & (roi[:, :, 2] <= 170)
         )
         return float(np.count_nonzero(blue)) / float(max(blue.size, 1))
+
+    def _bay_blue_mask(self, hsv: np.ndarray) -> np.ndarray:
+        return (
+            (hsv[:, :, 0] >= 95)
+            & (hsv[:, :, 0] <= 125)
+            & (hsv[:, :, 1] >= 150)
+            & (hsv[:, :, 2] >= 80)
+            & (hsv[:, :, 2] <= 170)
+        )
+
+    def _bay_blue_bottom(self, hsv: np.ndarray) -> float:
+        h, _w = hsv.shape[:2]
+        blue = self._bay_blue_mask(hsv[int(0.85 * h):, :])
+        return float(np.count_nonzero(blue)) / float(max(blue.size, 1))
+
+    def _bay_blue_center(self, hsv: np.ndarray) -> float:
+        h, w = hsv.shape[:2]
+        blue = self._bay_blue_mask(hsv[int(0.40 * h):int(0.75 * h), int(0.25 * w):int(0.75 * w)])
+        return float(np.count_nonzero(blue)) / float(max(blue.size, 1))
+
+    def _bay_blue_cx(self, hsv: np.ndarray) -> Optional[float]:
+        h, _w = hsv.shape[:2]
+        blue = self._bay_blue_mask(hsv)
+        blue[:int(0.35 * h), :] = False
+        _ys, xs = np.nonzero(blue)
+        if xs.size < 80:
+            return None
+        return float(xs.mean())
 
     def process(self, bgr: np.ndarray) -> VisionDebug:
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
@@ -381,5 +412,8 @@ class DeltaVision:
             yellow_agrees=yellow_agrees,
             marker_cx=self._marker_cx(bgr),
             bay_blue_left=self._bay_blue_left(hsv),
+            bay_blue_bottom=self._bay_blue_bottom(hsv),
+            bay_blue_center=self._bay_blue_center(hsv),
+            bay_blue_cx=self._bay_blue_cx(hsv),
             reason='; '.join(reasons),
         )

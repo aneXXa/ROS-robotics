@@ -2,6 +2,11 @@ delta:
   ros__parameters:
     use_sim_time: true
     vision_profile: sim
+    # /c_section: 0 AWAITING_START, 1 SPEED_UP, 2 BREAK, 3 FREE_MOVE,
+    # 4 BUMPY_ROAD, 5 FREE_MOVE, 6 BRICKS, 7 FREE_MOVE, 8 PARKING,
+    # 9 FREE_MOVE, 10 DOOR, 11 FREE_MOVE, 12 FINISH.
+    # Parking runs only on 8, after BRICKS and the free move on 7.
+    # On flag 8 the parking bays are on the left side of the robot.
 
     image_topic: /camera/image_raw
     scan_topic: /scan

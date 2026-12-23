@@ -16,16 +16,16 @@ from autorace_delta.lidar import LidarSituation, analyze_scan
 from autorace_delta.parking import APPROACH, DONE, NOT_PARKING, SEEK, ParkingManeuver
 from autorace_delta.vision import DeltaVision, VisionDebug
 
-# C_Section flags named by the user.
+# C_Section flags. Values are sequential: BRICKS, then FREE_MOVE, then PARKING.
 AWAITING_START = 0
 SPEED_UP = 1
 BREAK = 2
-FREE_MOVE = (3, 5, 8, 10, 12)
+FREE_MOVE = (3, 5, 7, 9, 11)
 BUMPY_ROAD = 4
 BRICKS = 6
-PARKING = 9
-DOOR = 11
-FINISH = 13
+PARKING = 8
+DOOR = 10
+FINISH = 12
 
 PARAM_DEFAULTS = {
     'image_topic': '/camera/image_raw',
@@ -186,18 +186,20 @@ class DeltaNode(Node):
             raw = pout.error
             park_status = pout.status
             reason = pout.reason
-            # Parking shares the construction road. While seeking or approaching,
-            # steer around a close block and keep the lane. Do not do this while
-            # turning into the bay, where a close return is the bay itself.
-            if park_status in (SEEK, APPROACH):
+            # Flag 8 is after BRICKS and flag 7. A close block on this road is
+            # still avoided while seeking. Do not mix the brick bias into the
+            # turn into the bay, where a close return is the bay itself.
+            if park_status == SEEK:
                 mixed, brick_reason = self._bricks(vision)
                 if 'no close obstacle' not in brick_reason:
                     raw = mixed
                     reason = reason + '; ' + brick_reason
         elif self._section == PARKING:
-            raw = vision.raw_error
+            # The parking road still has the construction blocks. After DONE,
+            # follow the lane and steer around a close block.
+            raw, reason = self._bricks(vision)
             park_status = DONE
-            reason = vision.reason + '; parking done, follow the lane'
+            reason = reason + '; parking done, follow the lane'
         elif self._section == BRICKS:
             raw, reason = self._bricks(vision)
         else:
