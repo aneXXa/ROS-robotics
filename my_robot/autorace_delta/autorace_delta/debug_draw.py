@@ -44,6 +44,8 @@ def overlay_image(
     _draw_fit(img, vision.white_fit, (255, 255, 255), y0, y1)
     _draw_fit(img, vision.ref_yellow, (0, 180, 255), y0, y1)
     _draw_fit(img, vision.yellow_fit, (0, 220, 255), y0, y1)
+    for x, y in vision.center_points:
+        cv2.circle(img, (int(round(x)), int(round(y))), 2, (0, 255, 0), -1)
     cv2.line(img, (0, vision.near_y), (img.shape[1] - 1, vision.near_y), (80, 80, 80), 1)
     lines = [
         f'C_Section={section} err={error:+.3f} park={park_status}',

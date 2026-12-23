@@ -47,6 +47,17 @@ PARAM_DEFAULTS = {
     'slope_norm': 1.20,
     'lateral_norm_px': 80.0,
     'center_heading_norm_px': 40.0,
+    'center_heading_gain': 0.42,
+    'center_lateral_gain': 1.20,
+    'center_lateral_norm_px': 70.0,
+    'center_straight_px': 14.0,
+    'lane_half_width_px': 100.0,
+    'curve_norm_px': 36.0,
+    'zigzag_curve_gain': 0.35,
+    'zigzag_lookahead_gain': 0.85,
+    'zigzag_roi_top_frac': 0.46,
+    'zigzag_lateral_gain': 1.45,
+    'zigzag_heading_gain': 0.08,
     'ema_alpha': 0.45,
     'roi_top_frac': 0.46,
     'roi_bottom_frac': 0.70,
@@ -75,9 +86,12 @@ PARAM_DEFAULTS = {
     'yellow_v_high': 255,
     'horiz_bar_width_frac': 0.28,
     'stop_bar_open_px': 28,
-    'bricks_front_m': 0.88,
-    'bricks_bias': 0.42,
-    'bricks_keep_line': 0.70,
+    'bricks_front_m': 1.05,
+    'bricks_bias': 0.55,
+    'bricks_keep_line': 0.55,
+    'car_half_width_m': 0.110,
+    'bricks_clearance_m': 0.040,
+    'bricks_side_hold': 0.85,
     'park_look_split_px': 320.0,
     'park_side_m': 1.15,
     'park_marker_left_min': 0.55,
@@ -146,31 +160,88 @@ class DeltaNode(Node):
         signed = float(self._p['error_sign']) * float(self._p['error_scale']) * raw
         return _clamp(signed, -float(self._p['error_limit']), float(self._p['error_limit']))
 
+    def _curve(self, vision: VisionDebug, raw: float, reason: str) -> tuple[float, str]:
+        if self._section != 5 or not vision.used_center:
+            return raw, reason
+        curve_gain = float(self._p['zigzag_curve_gain'])
+        look_gain = float(self._p['zigzag_lookahead_gain'])
+        lat_gain = float(self._p['zigzag_lateral_gain'])
+        head_gain = float(self._p['zigzag_heading_gain'])
+        look = vision.lookahead_term
+        # A bend moves the far center. If that look-ahead fights a near-center
+        # correction, keep the car between the edges first.
+        if abs(vision.lateral_term) > 0.25 and vision.lateral_term * look < 0.0:
+            look *= 0.25
+        mixed = (
+            lat_gain * vision.lateral_term
+            + head_gain * vision.heading_term
+            + curve_gain * vision.curve_term
+            + look_gain * look
+        )
+        return mixed, (
+            reason + f'; zigzag curve={vision.curve_term:+.2f} '
+            f'look={vision.lookahead_term:+.2f}'
+        )
+
     def _bricks(self, vision: VisionDebug) -> tuple[float, str]:
         raw = vision.raw_error
         reason = vision.reason
         lid = self._lidar
-        if lid is None or lid.front_min >= float(self._p['bricks_front_m']) or lid.free_side is None:
+        if lid is None:
             return raw, reason + '; bricks: no close obstacle'
-        bias = float(self._p['bricks_bias'])
+
+        half = float(self._p['car_half_width_m'])
+        clear = float(self._p['bricks_clearance_m'])
+        need = half + clear
+        front_hit = lid.front_min < float(self._p['bricks_front_m']) and lid.free_side is not None
+        left_close = lid.left_lat < need + 0.06
+        right_close = lid.right_lat < need + 0.06
+        if not front_hit and not left_close and not right_close:
+            return raw, reason + '; bricks: no close obstacle'
+
+        free = lid.free_side
+        block = lid.block_side
+        if left_close and (not right_close or lid.left_lat <= lid.right_lat):
+            block = 'left'
+            free = 'right'
+        elif right_close:
+            block = 'right'
+            free = 'left'
+        if free is None:
+            return raw, reason + '; bricks: no close obstacle'
+
+        # Gap still missing relative to body half-width plus the yaml clearance.
+        if block == 'left':
+            gap = lid.left_lat if lid.left_lat < 90.0 else lid.front_min
+        else:
+            gap = lid.right_lat if lid.right_lat < 90.0 else lid.front_min
+        short = max(0.0, need - gap)
+        scale = 1.0 + min(1.2, short / max(clear, 0.01))
+        if front_hit and gap > need:
+            scale = max(scale, 0.85)
+        bias = float(self._p['bricks_bias']) * scale
         # Free left -> positive error -> turn left. Free right -> negative error.
-        add = bias if lid.free_side == 'left' else -bias
-        # Stay inside the painted edges: do not bias toward a line that is already close.
+        add = bias if free == 'left' else -bias
+
+        # Keep the body off the paint, but do not drop the block offset while
+        # the measured gap is still inside the requested clearance.
         h_ok = True
-        if lid.free_side == 'right' and vision.white_fit.ok:
-            # White edge near the right border means the car is already far right.
-            if vision.white_fit.x_at(vision.near_y) > 0.92 * 640:
+        if free == 'right' and vision.white_fit.ok:
+            if vision.white_fit.x_at(vision.near_y) > 0.94 * 640:
                 h_ok = False
-        if lid.free_side == 'left' and vision.yellow_fit.ok:
-            if vision.yellow_fit.x_at(vision.near_y) < 0.08 * 640:
+        if free == 'left' and vision.yellow_fit.ok:
+            if vision.yellow_fit.x_at(vision.near_y) < 0.06 * 640:
                 h_ok = False
-        if not h_ok:
-            add *= 0.25
+        if not h_ok and short <= 0.0:
+            add *= 0.35
+        elif not h_ok:
+            add *= float(self._p['bricks_side_hold'])
+
         keep = float(self._p['bricks_keep_line'])
         mixed = keep * raw + add
         return mixed, (
-            reason + f'; bricks front={lid.front_min:.2f} block={lid.block_side} '
-            f'free={lid.free_side} bias={add:+.2f}'
+            reason + f'; bricks front={lid.front_min:.2f} block={block} '
+            f'free={free} gap={gap:.3f} need={need:.3f} bias={add:+.2f}'
         )
 
     def _on_image(self, msg: Image) -> None:
@@ -179,7 +250,7 @@ class DeltaNode(Node):
         except Exception as exc:  # noqa: BLE001
             self.get_logger().warning(f'cv_bridge: {exc}')
             return
-        vision = self._vision.process(bgr)
+        vision = self._vision.process(bgr, self._section)
         park_status = NOT_PARKING
         if self._section == PARKING and self._park.status != DONE:
             pout = self._park.step(vision, self._lidar)
@@ -205,8 +276,9 @@ class DeltaNode(Node):
         else:
             raw = vision.raw_error
             reason = vision.reason
+            raw, reason = self._curve(vision, raw, reason)
             if vision.going_straight:
-                reason += '; straight correction from white-line slope and offset'
+                reason += '; straight correction from road center'
             if self._section == AWAITING_START:
                 reason += '; AWAITING_START: error is published, wheels are not commanded by delta'
 

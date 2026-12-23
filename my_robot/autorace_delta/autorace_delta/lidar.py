@@ -22,6 +22,8 @@ class LidarSituation:
     marker_fwd: Optional[float]
     marker_left: Optional[float]
     points: List[Tuple[float, float]]
+    left_lat: float = 99.0
+    right_lat: float = 99.0
 
 
 def analyze_scan(
@@ -38,6 +40,8 @@ def analyze_scan(
     rear_rs: List[float] = []
     points: List[Tuple[float, float]] = []
     marker_hits: List[Tuple[float, float]] = []
+    left_lats: List[float] = []
+    right_lats: List[float] = []
 
     n = len(ranges)
     for i in range(n):
@@ -57,6 +61,13 @@ def analyze_scan(
             right_rs.append(r)
         if abs(ar) > 2.40:
             rear_rs.append(r)
+        # Lateral gap beside the chassis. A block stays visible here after the
+        # front cone has already passed it.
+        if -0.22 < xf < 0.42:
+            if yl > 0.03:
+                left_lats.append(yl)
+            elif yl < -0.03:
+                right_lats.append(-yl)
         # Occupied-bay marker sits left of a westbound car, beyond the near
         # block or curb. Near left hits are not the marker.
         if 0.45 < ar < 1.40 and 0.55 < yl < 1.20 and -0.50 < xf < 1.20:
@@ -103,4 +114,6 @@ def analyze_scan(
         marker_fwd=marker_fwd,
         marker_left=marker_left,
         points=points,
+        left_lat=float(min(left_lats, default=99.0)),
+        right_lat=float(min(right_lats, default=99.0)),
     )
