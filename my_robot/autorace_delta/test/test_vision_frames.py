@@ -24,6 +24,13 @@ PARAMS = {
     'straight_slope_tol': 0.85,
     'heading_gain': 0.55,
     'lateral_gain': 0.90,
+    'center_heading_gain': 0.42,
+    'center_lateral_gain': 1.20,
+    'center_lateral_norm_px': 70.0,
+    'center_heading_norm_px': 40.0,
+    'center_straight_px': 14.0,
+    'lane_half_width_px': 100.0,
+    'curve_norm_px': 36.0,
     'slope_norm': 1.20,
     'lateral_norm_px': 80.0,
     'white_h_low': 0, 'white_h_high': 179, 'white_s_low': 0, 'white_s_high': 55,
@@ -46,7 +53,9 @@ def test_start_finds_white_edge():
     vis = DeltaVision(PARAMS).process(_load('default-start.jpg'))
     assert vis.used_white
     assert vis.white_fit.ok
+    assert vis.used_center
     assert vis.going_straight
+    assert abs(vis.raw_error) < 0.25
 
 
 def test_stop_and_brake_marks_do_not_replace_the_white_edge():
@@ -57,3 +66,12 @@ def test_stop_and_brake_marks_do_not_replace_the_white_edge():
     assert brake.used_white
     assert barrier.used_white
     assert abs(brake.white_fit.slope - start.white_fit.slope) < 0.8
+    assert brake.used_center
+    assert barrier.used_center
+
+
+def test_zigzag_frame_reports_a_bend_from_the_road_center():
+    vis = DeltaVision(PARAMS).process(_load('default-zigzag.jpg'))
+    assert vis.used_center
+    assert vis.center_points
+    assert not vis.going_straight

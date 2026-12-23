@@ -48,6 +48,10 @@ class VisionDebug:
     bay_blue_center: float
     bay_blue_cx: Optional[float]
     reason: str
+    center_points: List[Point] = field(default_factory=list)
+    curve_term: float = 0.0
+    lookahead_term: float = 0.0
+    used_center: bool = False
 
 
 def _runs(xs: np.ndarray, gap: int = 3) -> List[Tuple[int, int]]:
@@ -241,7 +245,7 @@ class DeltaVision:
             return None
         return float(xs.mean())
 
-    def process(self, bgr: np.ndarray) -> VisionDebug:
+    def process(self, bgr: np.ndarray, section: int = 0) -> VisionDebug:
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
         white = self._mask(hsv, 'white')
         yellow = self._mask(hsv, 'yellow')
@@ -255,7 +259,11 @@ class DeltaVision:
         yellow_clean = cv2.bitwise_and(yellow, cv2.bitwise_not(yellow_horiz))
 
         h, w = white.shape
-        y0 = int(h * float(self.p.get('roi_top_frac', 0.46)))
+        roi_top = float(self.p.get('roi_top_frac', 0.46))
+        # Flag 5 needs the bend that sits above the straight-lane window.
+        if int(section) == 5:
+            roi_top = float(self.p.get('zigzag_roi_top_frac', roi_top))
+        y0 = int(h * roi_top)
         y1 = int(h * float(self.p.get('roi_bottom_frac', 0.70)))
         # A short visible segment can fall between sparse rows. Scan the ROI.
         row_count = max(int(self.p.get('lane_rows', 10)), max(1, y1 - y0))
@@ -263,6 +271,7 @@ class DeltaVision:
         value = hsv[:, :, 2]
         white_pts: List[Point] = []
         yellow_pts: List[Point] = []
+        row_edges: List[Tuple[int, Optional[float], Optional[float]]] = []
         for y in rows:
             # A wide horizontal bar on this row is a stop or parking mark, not the road edge.
             if float(np.count_nonzero(horiz[y])) > 0.22 * w:
@@ -273,6 +282,8 @@ class DeltaVision:
                 white_pts.append((wx, float(y)))
             if yx is not None:
                 yellow_pts.append((yx, float(y)))
+            if wx is not None or yx is not None:
+                row_edges.append((int(y), wx, yx))
 
         min_pts = int(self.p.get('min_fit_points', 3))
         white_fit = _fit(white_pts, min_pts)
@@ -388,9 +399,123 @@ class DeltaVision:
         elif used_white:
             reasons.append('not straight: white slope differs from the reference')
 
-        raw = heading_gain * heading + lateral_gain * lateral
-        if not used_white and not used_yellow:
-            raw = 0.0
+        # Steer from the road center measured between the two edges.
+        # A straight edge-to-reference compare fights a bend: the edges move
+        # even while the car is still in the middle of the lane.
+        center_points: List[Point] = []
+        half_samples: List[float] = []
+        pair_rows = 0
+        for y, wx, yx in row_edges:
+            if wx is not None and yx is not None and wx > yx + 18.0:
+                half_samples.append(0.5 * (wx - yx))
+                pair_rows += 1
+        half_default = float(self.p.get('lane_half_width_px', 100.0)) * scale_x
+        half_px = float(np.median(np.asarray(half_samples, dtype=np.float64))) if half_samples else half_default
+        pair_half_y: List[float] = []
+        pair_half_v: List[float] = []
+        for y, wx, yx in row_edges:
+            if wx is not None and yx is not None and wx > yx + 18.0:
+                pair_half_y.append(float(y))
+                pair_half_v.append(0.5 * (wx - yx))
+
+        def _half_at(y: float) -> float:
+            ref_half = 0.5 * (ref_white.x_at(y) - ref_yellow.x_at(y))
+            # Lane width in the image shrinks with distance. A single median
+            # half-width puts a far one-edge center on the wrong side of the lane.
+            if len(pair_half_y) >= 2:
+                half = float(np.interp(y, pair_half_y, pair_half_v))
+            elif pair_half_v:
+                half = float(pair_half_v[0])
+            else:
+                half = max(ref_half, half_default * 0.45)
+            return max(half, 18.0 * scale_x)
+
+        for y, wx, yx in row_edges:
+            half = _half_at(float(y))
+            if wx is not None and yx is not None and wx > yx + 18.0:
+                center_points.append((0.5 * (wx + yx), float(y)))
+            elif wx is not None:
+                center_points.append((wx - half, float(y)))
+            elif yx is not None:
+                center_points.append((yx + half, float(y)))
+
+        # Drop centers that left the image or jumped away from the lane.
+        # A bad far row otherwise tilts the heading on a straight.
+        cleaned: List[Point] = []
+        for cx, cy in center_points:
+            if 0.04 * w <= cx <= 0.96 * w:
+                cleaned.append((cx, cy))
+        if len(cleaned) >= min_pts:
+            xs = np.asarray([pt[0] for pt in cleaned], dtype=np.float64)
+            med = float(np.median(xs))
+            mad = float(np.median(np.abs(xs - med))) + 1.0
+            limit = max(42.0 * scale_x, 4.5 * mad)
+            cleaned = [pt for pt in cleaned if abs(pt[0] - med) <= limit]
+        if len(cleaned) >= min_pts:
+            center_points = cleaned
+
+        def _band_x(points: List[Point], y_lo: float, y_hi: float) -> float:
+            xs = [pt[0] for pt in points if y_lo <= pt[1] <= y_hi]
+            if not xs:
+                xs = [pt[0] for pt in points]
+            return float(np.median(np.asarray(xs, dtype=np.float64)))
+
+        curve_term = 0.0
+        lookahead_term = 0.0
+        used_center = False
+        min_center = max(3, min_pts)
+        if len(center_points) >= min_center:
+            used_center = True
+            ys_c = [pt[1] for pt in center_points]
+            lo_c = min(ys_c)
+            hi_c = max(ys_c)
+            span_c = max(hi_c - lo_c, 1.0)
+            far_c = lo_c + 0.22 * span_c
+            mid_c = lo_c + 0.52 * span_c
+            near_c = lo_c + 0.82 * span_c
+            band = max(6.0, 0.10 * span_c)
+            # Median bands follow a bend. A straight fit cuts the curve and
+            # then reports the car as centered while a wheel sits on the paint.
+            mid_far = _band_x(center_points, far_c - band, far_c + band)
+            mid_mid = _band_x(center_points, mid_c - band, mid_c + band)
+            mid_near = _band_x(center_points, near_c - band, near_c + band)
+            ref_far = 0.5 * (ref_white.x_at(far_c) + ref_yellow.x_at(far_c))
+            ref_near = 0.5 * (ref_white.x_at(near_c) + ref_yellow.x_at(near_c))
+            lat_norm_c = float(self.p.get('center_lateral_norm_px', self.p.get('lateral_norm_px', 80.0))) * scale_x
+            head_norm_c = float(self.p.get('center_heading_norm_px', 40.0)) * scale_x
+            curve_norm = float(self.p.get('curve_norm_px', 36.0)) * scale_x
+            lateral = (ref_near - mid_near) / max(lat_norm_c, 1.0)
+            heading = ((mid_near - mid_far) - (ref_near - ref_far)) / max(head_norm_c, 1.0)
+            # Image y grows downward. A bend that moves the far center changes
+            # the second difference of the sampled road center.
+            curve_px = mid_near - 2.0 * mid_mid + mid_far
+            curve_term = -curve_px / max(curve_norm, 1.0)
+            lookahead_term = (ref_far - mid_far) / max(lat_norm_c, 1.0)
+            center_drift = mid_near - mid_far
+            near_y = int(near_c)
+            center_heading_gain = float(self.p.get('center_heading_gain', heading_gain))
+            center_lateral_gain = float(self.p.get('center_lateral_gain', lateral_gain))
+            raw = center_heading_gain * heading + center_lateral_gain * lateral
+            reasons.append(
+                f'road center {mid_far:.1f}->{mid_near:.1f} ref {ref_far:.1f}->{ref_near:.1f} '
+                f'pairs={pair_rows} half={half_px:.1f}'
+            )
+            if pair_rows >= min_center:
+                reasons.append('center from both edges')
+            elif used_white and not used_yellow:
+                reasons.append('center from white edge and lane half-width')
+            elif used_yellow and not used_white:
+                reasons.append('center from yellow edge and lane half-width')
+            going_straight = abs(center_drift) <= float(self.p.get('center_straight_px', 14.0))
+            if going_straight:
+                reasons.append('straight: road center stays near the reference')
+            else:
+                reasons.append('bend: road center shifts along the look-ahead')
+        else:
+            raw = heading_gain * heading + lateral_gain * lateral
+            if not used_white and not used_yellow:
+                raw = 0.0
+            reasons.append('road center missing; edge fallback')
 
         return VisionDebug(
             white_mask=white,
@@ -416,4 +541,8 @@ class DeltaVision:
             bay_blue_center=self._bay_blue_center(hsv),
             bay_blue_cx=self._bay_blue_cx(hsv),
             reason='; '.join(reasons),
+            center_points=center_points,
+            curve_term=float(curve_term),
+            lookahead_term=float(lookahead_term),
+            used_center=used_center,
         )
