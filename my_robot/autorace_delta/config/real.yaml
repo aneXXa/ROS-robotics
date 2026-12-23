@@ -1,0 +1,77 @@
+delta:
+  ros__parameters:
+    use_sim_time: false
+    vision_profile: real
+    # /c_section: 0 AWAITING_START, 1 SPEED_UP, 2 BREAK, 3 FREE_MOVE,
+    # 4 BUMPY_ROAD, 5 FREE_MOVE, 6 BRICKS, 7 FREE_MOVE, 8 PARKING,
+    # 9 FREE_MOVE, 10 DOOR, 11 FREE_MOVE, 12 FINISH.
+    # Parking runs only on 8, after BRICKS and the free move on 7.
+    # On flag 8 the parking bays are on the left side of the robot.
+
+    image_topic: /camera/image_raw
+    scan_topic: /scan
+    c_section_topic: /c_section
+    angular_error_topic: /delta/angular_error
+    parking_status_topic: /delta/parking_status
+    debug_overlay_topic: /delta/debug/overlay
+    debug_stages_topic: /delta/debug/stages
+    debug_compare_topic: /delta/debug/compare
+    debug_lidar_topic: /delta/debug/lidar
+    debug_status_topic: /delta/debug/status
+
+    error_sign: 1.0
+    error_scale: 1.0
+    error_limit: 1.0
+    heading_gain: 0.55
+    lateral_gain: 0.90
+    slope_norm: 1.20
+    lateral_norm_px: 120.0
+    center_heading_norm_px: 60.0
+    ema_alpha: 0.45
+
+    roi_top_frac: 0.48
+    roi_bottom_frac: 0.68
+    lane_rows: 48
+    near_row_frac: 0.60
+    max_line_width_px: 50
+    min_line_width_px: 3
+    road_dark_v: 150
+    min_fit_points: 3
+
+    # Indoor start frame is wider. Recheck these after the first real frame.
+    ref_white_x0: -420.0
+    ref_white_slope: 2.40
+    ref_yellow_x0: 900.0
+    ref_yellow_slope: -1.80
+    straight_slope_tol: 0.90
+
+    white_h_low: 0
+    white_h_high: 179
+    white_s_low: 0
+    white_s_high: 50
+    white_v_low: 168
+    white_v_high: 255
+    yellow_h_low: 8
+    yellow_h_high: 42
+    yellow_s_low: 26
+    yellow_s_high: 255
+    yellow_v_low: 70
+    yellow_v_high: 255
+
+    horiz_bar_width_frac: 0.28
+    stop_bar_open_px: 36
+
+    bricks_front_m: 0.88
+    bricks_bias: 0.42
+    bricks_keep_line: 0.70
+
+    park_look_split_px: 640.0
+    park_side_m: 1.15
+    park_marker_left_min: 0.55
+    park_marker_left_max: 1.10
+    park_front_stop_m: 0.28
+    park_rear_stop_m: 0.18
+    park_hold_frames: 6
+    park_exit_after_frames: 36
+    park_look_yaw_gain: 0.85
+    park_enter_gain: 0.70
