@@ -41,6 +41,18 @@ delta:
     zigzag_heading_gain: 0.08
     ema_alpha: 0.45
 
+    # Crop / search window. Recheck these on the first real frame.
+    crop_left_frac: 0.00
+    crop_far_left_frac: 0.08
+    crop_right_frac: 1.00
+    crop_top_frac: 0.50
+    crop_bottom_frac: 0.64
+    zigzag_crop_left_frac: 0.00
+    zigzag_crop_far_left_frac: 0.02
+    zigzag_crop_right_frac: 1.00
+    zigzag_crop_top_frac: 0.48
+    zigzag_crop_bottom_frac: 0.68
+
     roi_top_frac: 0.48
     roi_bottom_frac: 0.68
     lane_rows: 48
