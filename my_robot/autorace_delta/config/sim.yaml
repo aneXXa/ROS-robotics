@@ -1,0 +1,75 @@
+delta:
+  ros__parameters:
+    use_sim_time: true
+    vision_profile: sim
+
+    image_topic: /camera/image_raw
+    scan_topic: /scan
+    c_section_topic: /c_section
+    angular_error_topic: /delta/angular_error
+    parking_status_topic: /delta/parking_status
+    debug_overlay_topic: /delta/debug/overlay
+    debug_stages_topic: /delta/debug/stages
+    debug_compare_topic: /delta/debug/compare
+    debug_lidar_topic: /delta/debug/lidar
+    debug_status_topic: /delta/debug/status
+
+    # Positive error means the later drive PID should command a left turn
+    # (positive ROS angular.z). Flip error_sign to -1.0 to invert.
+    error_sign: 1.0
+    error_scale: 1.0
+    error_limit: 1.0
+    heading_gain: 0.55
+    lateral_gain: 0.90
+    slope_norm: 1.20
+    lateral_norm_px: 80.0
+    center_heading_norm_px: 40.0
+    ema_alpha: 0.45
+
+    roi_top_frac: 0.46
+    roi_bottom_frac: 0.70
+    lane_rows: 48
+    near_row_frac: 0.62
+    max_line_width_px: 36
+    min_line_width_px: 3
+    road_dark_v: 130
+    min_fit_points: 3
+
+    # Reference white edge for a centered straight, 640x480.
+    # x = ref_white_x0 + ref_white_slope * y
+    ref_white_x0: -281.4
+    ref_white_slope: 3.039
+    ref_yellow_x0: 941.0
+    ref_yellow_slope: -3.139
+    straight_slope_tol: 0.85
+
+    white_h_low: 0
+    white_h_high: 179
+    white_s_low: 0
+    white_s_high: 55
+    white_v_low: 210
+    white_v_high: 255
+    yellow_h_low: 15
+    yellow_h_high: 40
+    yellow_s_low: 80
+    yellow_s_high: 255
+    yellow_v_low: 140
+    yellow_v_high: 255
+
+    horiz_bar_width_frac: 0.28
+    stop_bar_open_px: 28
+
+    bricks_front_m: 0.88
+    bricks_bias: 0.42
+    bricks_keep_line: 0.70
+
+    park_look_split_px: 320.0
+    park_side_m: 1.15
+    park_marker_left_min: 0.55
+    park_marker_left_max: 1.10
+    park_front_stop_m: 0.28
+    park_rear_stop_m: 0.18
+    park_hold_frames: 6
+    park_exit_after_frames: 36
+    park_look_yaw_gain: 0.85
+    park_enter_gain: 0.70

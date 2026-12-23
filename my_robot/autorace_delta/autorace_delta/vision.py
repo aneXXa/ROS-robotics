@@ -1,0 +1,385 @@
+"""Extract road-edge lines and compare them with a straight reference."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import List, Optional, Sequence, Tuple
+
+import cv2
+import numpy as np
+
+
+Point = Tuple[float, float]
+
+
+@dataclass
+class LineFit:
+    x0: float
+    slope: float
+    points: List[Point] = field(default_factory=list)
+    ok: bool = False
+
+    def x_at(self, y: float) -> float:
+        return float(self.x0 + self.slope * y)
+
+
+@dataclass
+class VisionDebug:
+    white_mask: np.ndarray
+    yellow_mask: np.ndarray
+    white_clean: np.ndarray
+    yellow_clean: np.ndarray
+    horiz_mask: np.ndarray
+    white_fit: LineFit
+    yellow_fit: LineFit
+    ref_white: LineFit
+    ref_yellow: LineFit
+    near_y: int
+    heading_term: float
+    lateral_term: float
+    raw_error: float
+    going_straight: bool
+    used_white: bool
+    used_yellow: bool
+    yellow_agrees: Optional[bool]
+    marker_cx: Optional[float]
+    bay_blue_left: float
+    reason: str
+
+
+def _runs(xs: np.ndarray, gap: int = 3) -> List[Tuple[int, int]]:
+    runs: List[Tuple[int, int]] = []
+    if xs.size == 0:
+        return runs
+    start = prev = int(xs[0])
+    for x in xs[1:]:
+        xi = int(x)
+        if xi <= prev + gap:
+            prev = xi
+        else:
+            runs.append((start, prev))
+            start = prev = xi
+    runs.append((start, prev))
+    return runs
+
+
+def _fit(points: Sequence[Point], min_points: int) -> LineFit:
+    if len(points) < min_points:
+        return LineFit(0.0, 0.0, list(points), False)
+    xs = np.asarray([p[0] for p in points], dtype=np.float64)
+    ys = np.asarray([p[1] for p in points], dtype=np.float64)
+    # Median pairwise slope, then drop points that do not sit on that edge.
+    slopes = []
+    for i in range(len(xs)):
+        for j in range(i + 1, len(xs)):
+            dy = ys[j] - ys[i]
+            if abs(dy) < 1.0:
+                continue
+            slopes.append((xs[j] - xs[i]) / dy)
+    if not slopes:
+        return LineFit(0.0, 0.0, list(points), False)
+    slope = float(np.median(np.asarray(slopes, dtype=np.float64)))
+    x0 = float(np.median(xs - slope * ys))
+    resid = np.abs(xs - (x0 + slope * ys))
+    keep = resid <= 16.0
+    if int(np.count_nonzero(keep)) >= min_points:
+        xs = xs[keep]
+        ys = ys[keep]
+        slope, x0 = np.polyfit(ys, xs, 1)
+        kept = [(float(x), float(y)) for x, y in zip(xs, ys)]
+    elif int(np.count_nonzero(keep)) >= 2:
+        xs = xs[keep]
+        ys = ys[keep]
+        slope, x0 = np.polyfit(ys, xs, 1)
+        kept = [(float(x), float(y)) for x, y in zip(xs, ys)]
+    else:
+        kept = list(points)
+        slope, x0 = np.polyfit(ys, xs, 1)
+    return LineFit(float(x0), float(slope), kept, len(kept) >= min_points)
+
+
+class DeltaVision:
+    def __init__(self, p: dict) -> None:
+        self.p = p
+
+    def _mask(self, hsv: np.ndarray, prefix: str) -> np.ndarray:
+        lo = np.array([
+            int(self.p[f'{prefix}_h_low']),
+            int(self.p[f'{prefix}_s_low']),
+            int(self.p[f'{prefix}_v_low']),
+        ], np.uint8)
+        hi = np.array([
+            int(self.p[f'{prefix}_h_high']),
+            int(self.p[f'{prefix}_s_high']),
+            int(self.p[f'{prefix}_v_high']),
+        ], np.uint8)
+        return cv2.inRange(hsv, lo, hi)
+
+    def _horizontal_bars(self, white: np.ndarray) -> np.ndarray:
+        h, w = white.shape
+        k = max(12, int(self.p.get('stop_bar_open_px', 28)))
+        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, 3))
+        horiz = cv2.morphologyEx(white, cv2.MORPH_OPEN, kernel)
+        # Drop short leftovers. A stop or parking bar is wide.
+        min_width = float(self.p.get('horiz_bar_width_frac', 0.28)) * w
+        cleaned = np.zeros_like(horiz)
+        for y in range(h):
+            xs = np.flatnonzero(horiz[y] > 0)
+            for a, b in _runs(xs, 4):
+                if (b - a + 1) >= min_width:
+                    cleaned[y, a:b + 1] = 255
+        return cleaned
+
+    def _white_inner(self, white: np.ndarray, value: np.ndarray, y: int) -> Optional[float]:
+        w = white.shape[1]
+        max_w = int(self.p.get('max_line_width_px', 36))
+        min_w = int(self.p.get('min_line_width_px', 3))
+        dark = float(self.p.get('road_dark_v', 130))
+        chosen = None
+        for a, b in _runs(np.flatnonzero(white[y] > 0)):
+            width = b - a + 1
+            if width < min_w or width > max_w:
+                continue
+            left = max(0, a - 14)
+            if a - left < 4:
+                continue
+            if float(np.median(value[y, left:a])) > dark:
+                continue
+            # Outer road edge stays on the right half while the car is on the lane.
+            if a < int(0.38 * w):
+                continue
+            chosen = float(a)
+        return chosen
+
+    def _yellow_inner(self, yellow: np.ndarray, value: np.ndarray, y: int) -> Optional[float]:
+        w = yellow.shape[1]
+        max_w = int(self.p.get('max_line_width_px', 36)) + 6
+        min_w = int(self.p.get('min_line_width_px', 3))
+        dark = float(self.p.get('road_dark_v', 130))
+        for a, b in _runs(np.flatnonzero(yellow[y] > 0)):
+            width = b - a + 1
+            if width < min_w or width > max_w:
+                continue
+            right = min(w - 1, b + 14)
+            if right - b < 4:
+                continue
+            if float(np.median(value[y, b + 1:right + 1])) > dark:
+                continue
+            if b > int(0.62 * w):
+                continue
+            return float(b)
+        return None
+
+    def _marker_cx(self, bgr: np.ndarray) -> Optional[float]:
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        blue, green, _red = cv2.split(bgr)
+        mask = (
+            (green.astype(np.int16) > blue.astype(np.int16) + 20)
+            & (green > 90)
+            & (hsv[:, :, 0] >= 68)
+            & (hsv[:, :, 0] <= 95)
+            & (hsv[:, :, 1] >= 90)
+        ).astype(np.uint8) * 255
+        mask[int(0.78 * bgr.shape[0]):, :] = 0
+        mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        best = None
+        for cnt in contours:
+            area = float(cv2.contourArea(cnt))
+            if area < 80.0:
+                continue
+            x, _y, bw, _bh = cv2.boundingRect(cnt)
+            if best is None or area > best[0]:
+                best = (area, x + 0.5 * bw)
+        if best is None:
+            return None
+        return float(best[1])
+
+    def _bay_blue_left(self, hsv: np.ndarray) -> float:
+        h, w = hsv.shape[:2]
+        roi = hsv[int(0.40 * h):int(0.78 * h), 0:int(0.48 * w)]
+        # Parking bay paint is a dark blue patch beside the north road.
+        # Bay paint is saturated blue. Dark asphalt has a similar hue but lower
+        # saturation and value, so those two cuts keep the road out of the mask.
+        blue = (
+            (roi[:, :, 0] >= 95)
+            & (roi[:, :, 0] <= 125)
+            & (roi[:, :, 1] >= 150)
+            & (roi[:, :, 2] >= 80)
+            & (roi[:, :, 2] <= 170)
+        )
+        return float(np.count_nonzero(blue)) / float(max(blue.size, 1))
+
+    def process(self, bgr: np.ndarray) -> VisionDebug:
+        hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
+        white = self._mask(hsv, 'white')
+        yellow = self._mask(hsv, 'yellow')
+        kernel = np.ones((3, 3), np.uint8)
+        white = cv2.morphologyEx(white, cv2.MORPH_OPEN, kernel)
+        yellow = cv2.morphologyEx(yellow, cv2.MORPH_OPEN, kernel)
+        horiz = self._horizontal_bars(white)
+        white_clean = cv2.bitwise_and(white, cv2.bitwise_not(horiz))
+        # Yellow brake bars are wide and horizontal. Remove those the same way.
+        yellow_horiz = self._horizontal_bars(yellow)
+        yellow_clean = cv2.bitwise_and(yellow, cv2.bitwise_not(yellow_horiz))
+
+        h, w = white.shape
+        y0 = int(h * float(self.p.get('roi_top_frac', 0.46)))
+        y1 = int(h * float(self.p.get('roi_bottom_frac', 0.70)))
+        # A short visible segment can fall between sparse rows. Scan the ROI.
+        row_count = max(int(self.p.get('lane_rows', 10)), max(1, y1 - y0))
+        rows = np.linspace(y0, max(y0, y1 - 1), num=row_count, dtype=int)
+        value = hsv[:, :, 2]
+        white_pts: List[Point] = []
+        yellow_pts: List[Point] = []
+        for y in rows:
+            # A wide horizontal bar on this row is a stop or parking mark, not the road edge.
+            if float(np.count_nonzero(horiz[y])) > 0.22 * w:
+                continue
+            wx = self._white_inner(white_clean, value, int(y))
+            yx = self._yellow_inner(yellow_clean, value, int(y))
+            if wx is not None:
+                white_pts.append((wx, float(y)))
+            if yx is not None:
+                yellow_pts.append((yx, float(y)))
+
+        min_pts = int(self.p.get('min_fit_points', 3))
+        white_fit = _fit(white_pts, min_pts)
+        yellow_fit = _fit(yellow_pts, min_pts)
+        scale_x = w / 640.0
+        ref_white = LineFit(
+            float(self.p['ref_white_x0']) * scale_x,
+            float(self.p['ref_white_slope']) * scale_x,
+            [],
+            True,
+        )
+        ref_yellow = LineFit(
+            float(self.p['ref_yellow_x0']) * scale_x,
+            float(self.p['ref_yellow_slope']) * scale_x,
+            [],
+            True,
+        )
+        near_y = int(h * float(self.p.get('near_row_frac', 0.62)))
+
+        heading = 0.0
+        lateral = 0.0
+        used_white = False
+        used_yellow = False
+        yellow_agrees: Optional[bool] = None
+        reasons: List[str] = []
+
+        slope_norm = float(self.p.get('slope_norm', 1.20))
+        lat_norm = float(self.p.get('lateral_norm_px', 80.0)) * scale_x
+        heading_gain = float(self.p.get('heading_gain', 0.55))
+        lateral_gain = float(self.p.get('lateral_gain', 0.90))
+        center_norm = float(self.p.get('center_heading_norm_px', 40.0)) * scale_x
+
+        def _row_on_fit(fit: LineFit, wanted: int) -> int:
+            if not fit.points:
+                return wanted
+            ys = [pt[1] for pt in fit.points]
+            return int(min(max(wanted, min(ys)), max(ys)))
+
+        white_heading = 0.0
+        white_lateral = 0.0
+        yellow_heading = 0.0
+        yellow_lateral = 0.0
+        white_row = _row_on_fit(white_fit, near_y)
+        yellow_row = _row_on_fit(yellow_fit, near_y)
+        if white_fit.ok:
+            used_white = True
+            white_heading = (ref_white.slope - white_fit.slope) / max(slope_norm, 1e-3)
+            white_lateral = (ref_white.x_at(white_row) - white_fit.x_at(white_row)) / max(lat_norm, 1.0)
+            reasons.append(
+                f'white slope={white_fit.slope:.3f} ref={ref_white.slope:.3f} '
+                f'x@{white_row}={white_fit.x_at(white_row):.1f} refx={ref_white.x_at(white_row):.1f}'
+            )
+        if yellow_fit.ok:
+            used_yellow = True
+            yellow_heading = (ref_yellow.slope - yellow_fit.slope) / max(slope_norm, 1e-3)
+            yellow_lateral = (ref_yellow.x_at(yellow_row) - yellow_fit.x_at(yellow_row)) / max(lat_norm, 1.0)
+            reasons.append(
+                f'yellow slope={yellow_fit.slope:.3f} ref={ref_yellow.slope:.3f} '
+                f'x@{yellow_row}={yellow_fit.x_at(yellow_row):.1f} refx={ref_yellow.x_at(yellow_row):.1f}'
+            )
+
+        center_drift = 0.0
+        if used_white and used_yellow:
+            # Compare the lane center with the reference center. A spawn slope
+            # is not reused as heading on another straight: the same camera can
+            # see a different line slope while the car is still centered.
+            ys_w = [pt[1] for pt in white_fit.points]
+            ys_y = [pt[1] for pt in yellow_fit.points]
+            lo = max(min(ys_w), min(ys_y))
+            hi = min(max(ys_w), max(ys_y))
+            if hi - lo >= 12.0:
+                far_y = lo + 0.25 * (hi - lo)
+                near_c = lo + 0.80 * (hi - lo)
+            else:
+                far_y = near_c = 0.5 * (lo + hi)
+            mid_far = 0.5 * (white_fit.x_at(far_y) + yellow_fit.x_at(far_y))
+            mid_near = 0.5 * (white_fit.x_at(near_c) + yellow_fit.x_at(near_c))
+            ref_far = 0.5 * (ref_white.x_at(far_y) + ref_yellow.x_at(far_y))
+            ref_near = 0.5 * (ref_white.x_at(near_c) + ref_yellow.x_at(near_c))
+            lateral = (ref_near - mid_near) / max(lat_norm, 1.0)
+            center_drift = mid_near - mid_far
+            heading = (center_drift - (ref_near - ref_far)) / max(center_norm, 1.0)
+            yellow_agrees = abs(white_lateral - yellow_lateral) < 0.55
+            near_y = int(near_c)
+            reasons.append(
+                f'lane center {mid_far:.1f}->{mid_near:.1f} ref {ref_far:.1f}->{ref_near:.1f}'
+            )
+            if yellow_agrees:
+                reasons.append('yellow cross-check agrees')
+            else:
+                reasons.append('yellow cross-check disagrees; lane center kept')
+        elif used_white:
+            heading = white_heading
+            lateral = white_lateral
+            near_y = white_row
+            reasons.append('white edge only')
+        elif used_yellow:
+            heading = yellow_heading
+            lateral = yellow_lateral
+            near_y = yellow_row
+            reasons.append('white edge missing; yellow cross-check used')
+        else:
+            reasons.append('no road edge')
+
+        slope_tol = float(self.p.get('straight_slope_tol', 0.85))
+        going_straight = bool(
+            used_white and abs(white_fit.slope - ref_white.slope) <= slope_tol
+        )
+        if used_white and used_yellow and abs(center_drift) <= 12.0:
+            going_straight = True
+        if going_straight:
+            reasons.append('straight: white slope is close to the reference')
+        elif used_white:
+            reasons.append('not straight: white slope differs from the reference')
+
+        raw = heading_gain * heading + lateral_gain * lateral
+        if not used_white and not used_yellow:
+            raw = 0.0
+
+        return VisionDebug(
+            white_mask=white,
+            yellow_mask=yellow,
+            white_clean=white_clean,
+            yellow_clean=yellow_clean,
+            horiz_mask=horiz,
+            white_fit=white_fit,
+            yellow_fit=yellow_fit,
+            ref_white=ref_white,
+            ref_yellow=ref_yellow,
+            near_y=near_y,
+            heading_term=float(heading),
+            lateral_term=float(lateral),
+            raw_error=float(raw),
+            going_straight=going_straight,
+            used_white=used_white,
+            used_yellow=used_yellow,
+            yellow_agrees=yellow_agrees,
+            marker_cx=self._marker_cx(bgr),
+            bay_blue_left=self._bay_blue_left(hsv),
+            reason='; '.join(reasons),
+        )
