@@ -29,6 +29,20 @@ delta:
     slope_norm: 1.20
     lateral_norm_px: 80.0
     center_heading_norm_px: 40.0
+    # Road-center steering. The center is the midpoint of the two edges.
+    # One missing edge is shifted by the lane half-width.
+    center_heading_gain: 0.42
+    center_lateral_gain: 1.20
+    center_lateral_norm_px: 70.0
+    center_straight_px: 14.0
+    lane_half_width_px: 100.0
+    # Flag 5 zigzag. Raise these to turn earlier into a bend.
+    curve_norm_px: 36.0
+    zigzag_curve_gain: 0.35
+    zigzag_lookahead_gain: 0.85
+    zigzag_roi_top_frac: 0.46
+    zigzag_lateral_gain: 1.45
+    zigzag_heading_gain: 0.08
     ema_alpha: 0.45
 
     roi_top_frac: 0.46
@@ -64,9 +78,13 @@ delta:
     horiz_bar_width_frac: 0.28
     stop_bar_open_px: 28
 
-    bricks_front_m: 0.88
-    bricks_bias: 0.42
-    bricks_keep_line: 0.70
+    bricks_front_m: 1.05
+    bricks_bias: 0.55
+    bricks_keep_line: 0.55
+    # Body half-width with the wheels, metres. Clearance is added on top.
+    car_half_width_m: 0.110
+    bricks_clearance_m: 0.040
+    bricks_side_hold: 0.85
 
     park_look_split_px: 320.0
     park_side_m: 1.15
