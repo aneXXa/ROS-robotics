@@ -39,6 +39,14 @@ PARAMS = {
     'yellow_v_low': 140, 'yellow_v_high': 255,
     'horiz_bar_width_frac': 0.28,
     'stop_bar_open_px': 28,
+    'crop_left_frac': 0.00,
+    'crop_far_left_frac': 0.00,
+    'crop_right_frac': 1.00,
+    'crop_top_frac': 0.48,
+    'crop_bottom_frac': 0.68,
+    'zigzag_crop_top_frac': 0.46,
+    'zigzag_crop_bottom_frac': 0.70,
+    'zigzag_crop_far_left_frac': 0.00,
 }
 
 
@@ -75,3 +83,21 @@ def test_zigzag_frame_reports_a_bend_from_the_road_center():
     assert vis.used_center
     assert vis.center_points
     assert not vis.going_straight
+
+
+def test_turn_frame_keeps_the_current_yellow_and_drops_the_neighbor():
+    path = Path(
+        '/cursor/stores/bc-8ff4bacb-eff6-4392-8fe6-22fe7f9bd21b/media/'
+        'autorace-center-steer/straight-end-camera.jpg'
+    )
+    img = cv2.imread(str(path))
+    assert img is not None, path
+    vis = DeltaVision(PARAMS).process(img, 3)
+    assert vis.used_yellow
+    assert vis.yellow_fit.ok
+    # The neighboring yellow sits further left. The current yellow is nearer
+    # the white edge, around x=160 on the mid rows of this frame.
+    near = [pt[0] for pt in vis.yellow_fit.points if 250 <= pt[1] <= 270]
+    assert near
+    assert min(near) > 120.0
+    assert 'rejected second yellow' in vis.reason

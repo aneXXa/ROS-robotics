@@ -37,9 +37,16 @@ def overlay_image(
     reason: str,
 ) -> np.ndarray:
     img = bgr.copy()
-    h, _w = img.shape[:2]
-    y0 = int(0.42 * h)
-    y1 = int(0.74 * h)
+    h, w = img.shape[:2]
+    y0 = int(vision.crop_top or int(0.42 * h))
+    y1 = int(vision.crop_bottom or int(0.74 * h))
+    far_left = int(vision.crop_far_left)
+    near_left = int(vision.crop_near_left)
+    crop_right = int(vision.crop_right or (w - 1))
+    cv2.line(img, (far_left, y0), (near_left, y1), (255, 128, 0), 1)
+    cv2.line(img, (crop_right - 1, y0), (crop_right - 1, y1), (255, 128, 0), 1)
+    cv2.line(img, (far_left, y0), (crop_right - 1, y0), (255, 128, 0), 1)
+    cv2.line(img, (near_left, y1), (crop_right - 1, y1), (255, 128, 0), 1)
     _draw_fit(img, vision.ref_white, (0, 255, 255), y0, y1)
     _draw_fit(img, vision.white_fit, (255, 255, 255), y0, y1)
     _draw_fit(img, vision.ref_yellow, (0, 180, 255), y0, y1)

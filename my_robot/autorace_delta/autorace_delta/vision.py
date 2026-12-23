@@ -52,6 +52,11 @@ class VisionDebug:
     curve_term: float = 0.0
     lookahead_term: float = 0.0
     used_center: bool = False
+    crop_top: int = 0
+    crop_bottom: int = 0
+    crop_near_left: int = 0
+    crop_far_left: int = 0
+    crop_right: int = 0
 
 
 def _runs(xs: np.ndarray, gap: int = 3) -> List[Tuple[int, int]]:
@@ -137,13 +142,78 @@ class DeltaVision:
                     cleaned[y, a:b + 1] = 255
         return cleaned
 
-    def _white_inner(self, white: np.ndarray, value: np.ndarray, y: int) -> Optional[float]:
+    def _param_frac(self, key: str, fallback: str, default: float) -> float:
+        if key in self.p and self.p[key] is not None:
+            return float(self.p[key])
+        if fallback in self.p and self.p[fallback] is not None:
+            return float(self.p[fallback])
+        return float(default)
+
+    def crop_window(self, h: int, w: int, section: int = 0) -> Tuple[int, int, int, int, int]:
+        """Return crop_top, crop_bottom, near_left, far_left, right in pixels."""
+        top_f = self._param_frac('crop_top_frac', 'roi_top_frac', 0.46)
+        bot_f = self._param_frac('crop_bottom_frac', 'roi_bottom_frac', 0.70)
+        left_f = float(self.p.get('crop_left_frac', 0.0))
+        right_f = float(self.p.get('crop_right_frac', 1.0))
+        far_f = float(self.p.get('crop_far_left_frac', left_f))
+        if int(section) == 5:
+            top_f = float(self.p.get('zigzag_crop_top_frac', self.p.get('zigzag_roi_top_frac', top_f)))
+            left_f = float(self.p.get('zigzag_crop_left_frac', left_f))
+            far_f = float(self.p.get('zigzag_crop_far_left_frac', far_f))
+            bot_f = float(self.p.get('zigzag_crop_bottom_frac', bot_f))
+            right_f = float(self.p.get('zigzag_crop_right_frac', right_f))
+        top = int(round(h * min(max(top_f, 0.0), 0.95)))
+        bot = int(round(h * min(max(bot_f, top_f + 0.02), 1.0)))
+        near_left = int(round(w * min(max(left_f, 0.0), 0.45)))
+        far_left = int(round(w * min(max(far_f, left_f), 0.55)))
+        right = int(round(w * min(max(right_f, 0.55), 1.0)))
+        if right <= far_left + 8:
+            right = min(w, far_left + 8)
+        return top, bot, near_left, far_left, right
+
+    def _row_crop_x(self, y: int, top: int, bot: int, near_left: int, far_left: int, right: int) -> Tuple[int, int]:
+        span = max(bot - top, 1)
+        t = min(1.0, max(0.0, (float(y) - float(top)) / float(span)))
+        left = int(round((1.0 - t) * far_left + t * near_left))
+        return left, right
+
+    def _apply_crop(
+        self,
+        mask: np.ndarray,
+        top: int,
+        bot: int,
+        near_left: int,
+        far_left: int,
+        right: int,
+    ) -> None:
+        h, w = mask.shape
+        mask[:top, :] = 0
+        mask[bot:, :] = 0
+        for y in range(top, min(bot, h)):
+            left, x1 = self._row_crop_x(y, top, bot, near_left, far_left, right)
+            if left > 0:
+                mask[y, :left] = 0
+            if x1 < w:
+                mask[y, x1:] = 0
+
+    def _white_inner(
+        self,
+        white: np.ndarray,
+        value: np.ndarray,
+        y: int,
+        x_lo: int = 0,
+        x_hi: Optional[int] = None,
+    ) -> Optional[float]:
         w = white.shape[1]
+        if x_hi is None:
+            x_hi = w
         max_w = int(self.p.get('max_line_width_px', 36))
         min_w = int(self.p.get('min_line_width_px', 3))
         dark = float(self.p.get('road_dark_v', 130))
         chosen = None
         for a, b in _runs(np.flatnonzero(white[y] > 0)):
+            if a < x_lo or a >= x_hi:
+                continue
             width = b - a + 1
             if width < min_w or width > max_w:
                 continue
@@ -158,12 +228,25 @@ class DeltaVision:
             chosen = float(a)
         return chosen
 
-    def _yellow_inner(self, yellow: np.ndarray, value: np.ndarray, y: int) -> Optional[float]:
+    def _yellow_inner(
+        self,
+        yellow: np.ndarray,
+        value: np.ndarray,
+        y: int,
+        x_lo: int = 0,
+        x_hi: Optional[int] = None,
+        white_x: Optional[float] = None,
+    ) -> Optional[float]:
         w = yellow.shape[1]
+        if x_hi is None:
+            x_hi = w
         max_w = int(self.p.get('max_line_width_px', 36)) + 6
         min_w = int(self.p.get('min_line_width_px', 3))
         dark = float(self.p.get('road_dark_v', 130))
+        chosen = None
         for a, b in _runs(np.flatnonzero(yellow[y] > 0)):
+            if b < x_lo or b >= x_hi:
+                continue
             width = b - a + 1
             if width < min_w or width > max_w:
                 continue
@@ -173,6 +256,36 @@ class DeltaVision:
             if float(np.median(value[y, b + 1:right + 1])) > dark:
                 continue
             if b > int(0.62 * w):
+                continue
+            # A second yellow further left belongs to the next road section.
+            # Keep the yellow closest to the current white edge.
+            if white_x is not None and b >= white_x - 18.0:
+                continue
+            chosen = float(b)
+        return chosen
+
+    def _left_yellow(
+        self,
+        yellow: np.ndarray,
+        value: np.ndarray,
+        y: int,
+        x_lo: int,
+        x_hi: int,
+    ) -> Optional[float]:
+        w = yellow.shape[1]
+        max_w = int(self.p.get('max_line_width_px', 36)) + 6
+        min_w = int(self.p.get('min_line_width_px', 3))
+        dark = float(self.p.get('road_dark_v', 130))
+        for a, b in _runs(np.flatnonzero(yellow[y] > 0)):
+            if b < x_lo or b >= x_hi:
+                continue
+            width = b - a + 1
+            if width < min_w or width > max_w:
+                continue
+            right = min(w - 1, b + 14)
+            if right - b < 4:
+                continue
+            if float(np.median(value[y, b + 1:right + 1])) > dark:
                 continue
             return float(b)
         return None
@@ -259,12 +372,11 @@ class DeltaVision:
         yellow_clean = cv2.bitwise_and(yellow, cv2.bitwise_not(yellow_horiz))
 
         h, w = white.shape
-        roi_top = float(self.p.get('roi_top_frac', 0.46))
-        # Flag 5 needs the bend that sits above the straight-lane window.
-        if int(section) == 5:
-            roi_top = float(self.p.get('zigzag_roi_top_frac', roi_top))
-        y0 = int(h * roi_top)
-        y1 = int(h * float(self.p.get('roi_bottom_frac', 0.70)))
+        crop_top, crop_bot, near_left, far_left, crop_right = self.crop_window(h, w, section)
+        self._apply_crop(white_clean, crop_top, crop_bot, near_left, far_left, crop_right)
+        self._apply_crop(yellow_clean, crop_top, crop_bot, near_left, far_left, crop_right)
+        y0 = crop_top
+        y1 = crop_bot
         # A short visible segment can fall between sparse rows. Scan the ROI.
         row_count = max(int(self.p.get('lane_rows', 10)), max(1, y1 - y0))
         rows = np.linspace(y0, max(y0, y1 - 1), num=row_count, dtype=int)
@@ -272,12 +384,17 @@ class DeltaVision:
         white_pts: List[Point] = []
         yellow_pts: List[Point] = []
         row_edges: List[Tuple[int, Optional[float], Optional[float]]] = []
+        rejected_yellow = 0
         for y in rows:
             # A wide horizontal bar on this row is a stop or parking mark, not the road edge.
             if float(np.count_nonzero(horiz[y])) > 0.22 * w:
                 continue
-            wx = self._white_inner(white_clean, value, int(y))
-            yx = self._yellow_inner(yellow_clean, value, int(y))
+            x_lo, x_hi = self._row_crop_x(int(y), crop_top, crop_bot, near_left, far_left, crop_right)
+            wx = self._white_inner(white_clean, value, int(y), x_lo, x_hi)
+            yx = self._yellow_inner(yellow_clean, value, int(y), x_lo, x_hi, wx)
+            left_yellow = self._left_yellow(yellow_clean, value, int(y), x_lo, x_hi)
+            if yx is not None and left_yellow is not None and left_yellow < yx - 8.0:
+                rejected_yellow += 1
             if wx is not None:
                 white_pts.append((wx, float(y)))
             if yx is not None:
@@ -302,6 +419,7 @@ class DeltaVision:
             True,
         )
         near_y = int(h * float(self.p.get('near_row_frac', 0.62)))
+        near_y = int(min(max(near_y, y0), max(y0, y1 - 1)))
 
         heading = 0.0
         lateral = 0.0
@@ -517,6 +635,12 @@ class DeltaVision:
                 raw = 0.0
             reasons.append('road center missing; edge fallback')
 
+        reasons.append(
+            f'crop y={y0}:{y1} x={far_left}:{near_left}->{crop_right}'
+        )
+        if rejected_yellow:
+            reasons.append(f'rejected second yellow on {rejected_yellow} rows')
+
         return VisionDebug(
             white_mask=white,
             yellow_mask=yellow,
@@ -545,4 +669,9 @@ class DeltaVision:
             curve_term=float(curve_term),
             lookahead_term=float(lookahead_term),
             used_center=used_center,
+            crop_top=int(y0),
+            crop_bottom=int(y1),
+            crop_near_left=int(near_left),
+            crop_far_left=int(far_left),
+            crop_right=int(crop_right),
         )
