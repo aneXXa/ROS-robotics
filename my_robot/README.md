@@ -9,6 +9,8 @@
 - `robot_description` — Xacro/URDF дифференциального `robocar` (`urdf/robocar.urdf.xacro`, `config/robocar_params.yaml`) с моделью камеры, RPLIDAR C1 (на высоте `156 мм`), IMU и дифференциального привода.
 - `robot_bringup` — мир Gazebo `autorace_2026.sdf`, меши трассы и неровностей `620 × 75 × 12,5 мм`, конфигурация `ros_gz_bridge`, launch `autorace_2026.launch.py` и профиль RViz2.
 - `referee_console` — адаптер `/cmd_vel` (`TwistStamped` → `Twist` с watchdog `0,35 с`) и пульт трассы `sim_track_control` (светофор, шлагбаум, случайная расстановка блоков и парковки).
+- `lane_follower` — миссия AutoRace 2026: launch `lane_follower.launch.py` для симуляции, `lane_follower_real.launch.py` для робота и отдельная проверка `robot_check.launch.py`.
+- `autorace_delta` — узел руления по камере и лидару. Launch `delta.launch.py` не командует колёсами. `delta_sim_check.launch.py` нужен только для проверки в Gazebo.
 
 ## Сборка и запуск (ROS 2 Lyrical + Gazebo Jetty)
 
