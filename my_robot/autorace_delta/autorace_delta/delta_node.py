@@ -13,6 +13,7 @@ from sensor_msgs.msg import Image, Imu, LaserScan
 from std_msgs.msg import Float32, Int32, String
 
 from autorace_delta.debug_draw import compare_image, lidar_image, overlay_image, stages_image
+from autorace_delta.lane_steer import LaneSteer
 from autorace_delta.lidar import LidarSituation, analyze_scan
 from autorace_delta.parking import APPROACH, DONE, NOT_PARKING, SEEK, ParkingManeuver
 from autorace_delta.turn import LINE, TurnController, yaw_from_quat
@@ -105,6 +106,10 @@ PARAM_DEFAULTS = {
     'turn_bend_norm_px': 40.0,
     'zigzag_bend_gain': 0.55,
     'zigzag_abort_deg': 55.0,
+    'lane_min_pixels': 30,
+    'lane_half_frac': 0.37,
+    'turn_near_slope': 0.75,
+    'turn_near_straight': 0.22,
     'bricks_front_m': 0.88,
     'bricks_bias': 0.42,
     'bricks_keep_line': 0.70,
@@ -137,6 +142,7 @@ class DeltaNode(Node):
         self._vision = DeltaVision(self._p)
         self._park = ParkingManeuver(self._p)
         self._turn = TurnController(self._p)
+        self._lane = LaneSteer(self._p)
         self._section = AWAITING_START
         self._lidar: Optional[LidarSituation] = None
         self._error = 0.0
@@ -240,6 +246,8 @@ class DeltaNode(Node):
             return
         vision = self._vision.process(bgr, section=self._section)
         park_status = NOT_PARKING
+        if self._section == PARKING:
+            self._lane.reset()
         if self._section == PARKING and self._park.status != DONE:
             pout = self._park.step(vision, self._lidar)
             raw = pout.error
@@ -266,18 +274,13 @@ class DeltaNode(Node):
                 raw = turned.error
                 reason = turned.reason
         else:
-            raw = vision.raw_error
-            reason = vision.reason
-            turned = self._turn.step(vision, self._yaw(), self._section, raw)
-            if turned.state != LINE:
-                raw = turned.error
-                reason = turned.reason
-            elif vision.curve_mode:
-                reason += '; curve ribbon follows the visible edges'
-            elif vision.going_straight:
-                reason += '; straight correction from white-line slope and offset'
-            if turned.state == LINE:
-                reason += '; ' + turned.reason
+            # Straight driving and turns use the adapted lane-centroid error.
+            # Parking and bricks keep their own steering above.
+            if self._section == PARKING:
+                self._lane.reset()
+            steered = self._lane.step(vision)
+            raw = steered.error
+            reason = steered.reason
             if self._section == AWAITING_START:
                 reason += '; AWAITING_START: error is published, wheels are not commanded by delta'
 

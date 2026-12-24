@@ -105,6 +105,14 @@ delta:
     zigzag_bend_gain: 0.55
     zigzag_abort_deg: 55.0
 
+    # Adapted lane-keeper baseline. Straight driving uses both tape centroids.
+    # A turn starts only after the near white slope leaves the straight reference,
+    # and then steering uses the white line only.
+    lane_min_pixels: 30
+    lane_half_frac: 0.37
+    turn_near_slope: 0.75
+    turn_near_straight: 0.22
+
     bricks_front_m: 0.88
     bricks_bias: 0.42
     bricks_keep_line: 0.70
