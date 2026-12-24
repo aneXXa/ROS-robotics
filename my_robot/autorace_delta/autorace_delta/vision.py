@@ -457,6 +457,136 @@ class DeltaVision:
             return None
         return float(xs.mean())
 
+    def _road_blue(self, hsv: np.ndarray) -> np.ndarray:
+        # Bay paint beside a parking line. Dark asphalt has a similar hue and
+        # a lower saturation, so the saturation cut keeps the road out.
+        return (
+            (hsv[:, :, 0] >= 95)
+            & (hsv[:, :, 0] <= 128)
+            & (hsv[:, :, 1] >= 90)
+            & (hsv[:, :, 2] >= 70)
+            & (hsv[:, :, 2] <= 200)
+        )
+
+    def _road_side_ok(
+        self,
+        val: np.ndarray,
+        sat: np.ndarray,
+        blue: np.ndarray,
+        y: int,
+        x: int,
+        mark: int,
+    ) -> bool:
+        h = val.shape[0]
+        y = int(min(max(y, 0), h - 1))
+        side = int(val[y, x])
+        if side <= 128 and mark >= side + 18:
+            return True
+        if bool(blue[y, x]) and mark >= side + 12:
+            return True
+        # A gray specular floor stays bright and nearly unsaturated. Road beside
+        # a painted mark is darker, or it keeps some color.
+        if side <= 145 and int(sat[y, x]) >= 24 and mark >= side + 18:
+            return True
+        return False
+
+    def _road_white_bars(self, hsv: np.ndarray) -> np.ndarray:
+        """Road-level white parking marks.
+
+        Ceiling lights, window glare, and floor glare are bright too. A mark is
+        kept only below the wall line, and only when the paint drops onto dark
+        road or blue bay paint. The lane crop is not applied: the near parking
+        bar sits below that window.
+        """
+        val = hsv[:, :, 2].astype(np.int16)
+        sat = hsv[:, :, 1]
+        h, w = val.shape
+        v_low = int(self.p.get('white_v_low', 168))
+        s_high = int(self.p.get('white_s_high', 50))
+        white = (val >= v_low) & (sat <= s_high)
+        blue = self._road_blue(hsv)
+        y_top = int(round(0.46 * h))
+        ridge = np.zeros((h, w), np.uint8)
+
+        for x in range(w):
+            y = y_top
+            while y < h:
+                if not white[y, x]:
+                    y += 1
+                    continue
+                y0 = y
+                while y < h and white[y, x]:
+                    y += 1
+                y1 = y - 1
+                height = y1 - y0 + 1
+                mark = int(np.median(val[y0:y1 + 1, x]))
+                ya = y0 - 1
+                while ya > 0 and white[ya, x]:
+                    ya -= 1
+                yb = y1 + 1
+                while yb < h - 1 and white[yb, x]:
+                    yb += 1
+                above_ok = self._road_side_ok(val, sat, blue, ya, x, mark)
+                below_ok = self._road_side_ok(val, sat, blue, yb, x, mark)
+                # A near bar grows taller toward the camera. A floor fill is
+                # taller still, and it does not drop on both sides.
+                max_h = 16 + int(40 * (y0 / max(h - 1, 1)))
+                short = 2 <= height <= max_h
+                if short and above_ok and below_ok:
+                    ridge[y0:y1 + 1, x] = 255
+                elif short and (above_ok or below_ok) and (bool(blue[ya, x]) or bool(blue[yb, x])):
+                    ridge[y0:y1 + 1, x] = 255
+                elif height > max_h and above_ok and below_ok:
+                    ridge[y0:min(h, y0 + 3), x] = 255
+                    ridge[max(0, y1 - 2):y1 + 1, x] = 255
+
+        # A thin bay line can break out of the white run. Keep the local peak.
+        span = 10
+        for x in range(w):
+            for y in range(y_top, h):
+                if not white[y, x] or ridge[y, x]:
+                    continue
+                mark = int(val[y, x])
+                up = y - 1
+                while up > max(0, y - span) and white[up, x]:
+                    up -= 1
+                dn = y + 1
+                while dn < min(h - 1, y + span) and white[dn, x]:
+                    dn += 1
+                up = min(max(up, 0), h - 1)
+                dn = min(max(dn, 0), h - 1)
+                above_ok = self._road_side_ok(val, sat, blue, up, x, mark)
+                below_ok = self._road_side_ok(val, sat, blue, dn, x, mark)
+                if above_ok and below_ok:
+                    ridge[y, x] = 255
+                elif (bool(blue[up, x]) or bool(blue[dn, x])) and (above_ok or below_ok):
+                    ridge[y, x] = 255
+
+        joined = cv2.morphologyEx(
+            ridge,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (15, 3)),
+        )
+        found = np.zeros((h, w), np.uint8)
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            (joined > 0).astype(np.uint8), 8
+        )
+        near = cv2.dilate(white.astype(np.uint8) * 255, np.ones((3, 3), np.uint8))
+        blue_d = cv2.dilate(blue.astype(np.uint8), np.ones((7, 7), np.uint8)) > 0
+        for idx in range(1, count):
+            x, y, bw, bh, area = (int(v) for v in stats[idx])
+            if area < 18 or bw < 16:
+                continue
+            comp = labels == idx
+            touch = int(np.count_nonzero(comp & blue_d))
+            med_y = float(np.median(np.nonzero(comp)[0]))
+            # A long strip on the wall line, with no bay paint, is the wall base.
+            if touch < 6 and med_y < 0.50 * h and bw >= int(0.42 * w) and bh <= 16:
+                continue
+            found[np.logical_and(comp, near > 0)] = 255
+        found[:y_top, :] = 0
+        return found
+
     def process(self, bgr: np.ndarray, section: int = 0) -> VisionDebug:
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
         white = self._mask(hsv, 'white')
@@ -502,6 +632,10 @@ class DeltaVision:
         self._apply_crop(
             horiz, crop_top, crop_bot, crop_open, near_left, far_left, near_right, far_right
         )
+        if int(section) == 8:
+            # Steering still ignores the white marks. The parking view keeps the
+            # road-level white bar, including the near bar below the lane crop.
+            horiz = cv2.bitwise_or(horiz, self._road_white_bars(hsv))
         y0 = crop_top
         y1 = crop_bot
         # A short visible segment can fall between sparse rows. Scan the crop.

@@ -108,7 +108,7 @@ PARAM_DEFAULTS = {
     'zigzag_bend_gain': 0.55,
     'zigzag_abort_deg': 55.0,
     'lane_min_pixels': 30,
-    'lane_half_frac': 0.37,
+    'lane_half_frac': 0.28,
     'turn_near_slope': 0.75,
     'turn_near_straight': 0.22,
     'bricks_front_m': 0.88,

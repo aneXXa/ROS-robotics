@@ -108,31 +108,23 @@ def test_far_white_bend_does_not_start_the_turn():
     assert not out.white_only
 
 
-def test_near_white_curve_starts_a_white_only_turn():
+def test_near_white_curve_still_uses_both_tape_centroids():
     steer = LaneSteer(PARAMS)
     vision = _sloped(near_slope=3.70, far_bend=-30.0)
     out = None
     for _ in range(3):
         out = steer.step(vision)
-    assert out.mode == TURN
-    assert out.white_only
-    assert 'not a fixed arc' in out.reason
+    assert out.mode == STRAIGHT
+    assert not out.white_only
+    assert 'both tape centroids' in out.reason
     shifted = _sloped(near_slope=3.70, far_bend=-30.0)
     shifted.yellow_clean[:] = 0
     shifted.yellow_clean[250:300, 10:40] = 255
     held = steer.step(shifted)
-    assert held.mode == TURN
-    assert abs(held.error - out.error) < 0.08
-    lost = _sloped(near_slope=3.70, far_bend=-30.0)
-    lost.white_clean[:] = 0
-    lost.white_fit = LineFit(0.0, 0.0, [], False)
-    kept = steer.step(lost)
-    assert kept.mode == TURN
-    assert kept.white_only
-    if abs(held.error) >= 0.18:
-        assert abs(kept.error - held.error) < 1e-6
-    else:
-        assert abs(kept.error) >= 0.18
+    # Yellow moved to the left edge, so the midpoint moves left and delta
+    # asks for a left turn. The curve is not switched to white only.
+    assert held.mode == STRAIGHT
+    assert held.error > out.error + 0.05
 
 
 def test_missing_yellow_uses_the_white_half_lane_offset():

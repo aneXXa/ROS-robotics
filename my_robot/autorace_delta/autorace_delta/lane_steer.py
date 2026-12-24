@@ -1,14 +1,10 @@
-"""Straight and turn steering adapted from robocar_lane baseline.
+"""Lane error adapted from robocar_lane baseline.
 
-The other package finds the yellow and white tape centroids in the camera
-ROI and steers toward their midpoint. One missing tape is replaced by a
-half-lane offset. Delta keeps its own crop and cleaned masks, and publishes
-the same kind of error on /delta/angular_error.
-
-A turn does not start when only the far white edge leaves the straight
-reference. It starts after the near white edge itself has turned. During
-that turn the error comes from the white line only. The path is followed
-continuously, so a zigzag is not one fixed arc.
+The other package finds the left and right tape centroids and steers toward
+their midpoint. One missing tape is replaced by a half-lane offset of 0.28
+of the image width. The same error is used on a straight and on a turn.
+Delta keeps its own crop and cleaned masks, flips the sign, and publishes
+/delta/angular_error.
 """
 
 from __future__ import annotations
@@ -115,71 +111,12 @@ class LaneSteer:
         height, width = vision.white_clean.shape[:2]
         _ = height
         min_pixels = int(self.p.get('lane_min_pixels', 30))
-        # 0.28 is the other package's half-lane fraction. This camera and crop
-        # put the straight white centroid farther from the image center, so the
-        # default follows the measured straight offset.
-        half = float(self.p.get('lane_half_frac', 0.37))
+        # robocar_lane uses 0.28 of the image width when one tape is missing.
+        half = float(self.p.get('lane_half_frac', 0.28))
         yellow_x = mask_centroid_x(vision.yellow_clean, min_pixels)
         white_x = mask_centroid_x(vision.white_clean, min_pixels)
-
-        slope = near_white_slope(vision)
-        far_residual = far_white_residual(vision)
-        ref_slope = float(vision.ref_white.slope)
-        if self.straight_slope is None:
-            self.straight_slope = ref_slope
-        baseline = self.straight_slope
-        enter_delta = float(self.p.get('turn_near_slope', 0.75))
-        exit_delta = float(self.p.get('turn_near_straight', 0.22))
-        far_straight_px = float(self.p.get('turn_straight_px', 10.0))
-        near_turned = slope is not None and abs(slope - baseline) >= enter_delta
-        near_straight = slope is not None and abs(slope - baseline) <= exit_delta
-        far_straight = far_residual is not None and abs(far_residual) <= far_straight_px
-
-        if self.mode == STRAIGHT:
-            if near_turned:
-                self.enter_votes += 1
-            else:
-                self.enter_votes = 0
-            if self.enter_votes >= int(self.p.get('turn_enter_frames', 3)):
-                self.mode = TURN
-                self.enter_votes = 0
-                self.exit_votes = 0
-        else:
-            # A near slope that briefly looks straight is not the exit. The far
-            # white edge must also lie on the near straight line again.
-            if near_straight and far_straight:
-                self.exit_votes += 1
-            else:
-                self.exit_votes = 0
-            if self.exit_votes >= int(self.p.get('turn_exit_frames', 4)):
-                self.mode = STRAIGHT
-                self.exit_votes = 0
-                self.enter_votes = 0
-
-        if self.mode == TURN:
-            # White line only. A missing yellow tape must not pull the turn.
-            keeper = keeper_error(None, white_x, width, half)
-            if keeper is None:
-                # White left the crop. Keep the last white-line error instead of
-                # dropping to zero or switching to the yellow line.
-                error = self.last_turn_error
-                if abs(error) < 0.18:
-                    error = 0.28 if self.last_turn_error >= 0.0 else -0.28
-            else:
-                error = self._delta_error(keeper)
-                self.last_turn_error = error
-            side = 'left' if error >= 0.0 else 'right'
-            slope_txt = 'none' if slope is None else f'{slope:.3f}'
-            return LaneOut(
-                error,
-                TURN,
-                True,
-                (
-                    f'turn TURN {side} white-only near_slope={slope_txt} '
-                    f'ref={ref_slope:.3f}; not a fixed arc'
-                ),
-            )
-
+        # One law for the straight and the turn: no separate white-only mode.
+        self.mode = STRAIGHT
         keeper = keeper_error(yellow_x, white_x, width, half)
         error = self._delta_error(keeper)
         if yellow_x is not None and white_x is not None:
@@ -190,10 +127,9 @@ class LaneSteer:
             how = 'yellow centroid, white missing'
         else:
             how = 'no tape centroid'
-        slope_txt = 'none' if slope is None else f'{slope:.3f}'
         return LaneOut(
             error,
             STRAIGHT,
             False,
-            f'straight lane center from {how}; near white slope={slope_txt}',
+            f'lane center from {how}',
         )
