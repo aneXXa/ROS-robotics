@@ -12,7 +12,9 @@ delta:
     scan_topic: /scan
     odom_topic: /odom
     imu_topic: /ap/imu/experimental/data
-    c_section_topic: /c_section
+    # Robot classifier publishes the latched flag here as std_msgs/Int8.
+    c_section_topic: /classifier/c_section
+    c_section_type: int8
     angular_error_topic: /delta/angular_error
     parking_status_topic: /delta/parking_status
     debug_overlay_topic: /delta/debug/overlay

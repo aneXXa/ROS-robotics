@@ -7,10 +7,10 @@ from typing import Optional
 import rclpy
 from cv_bridge import CvBridge
 from rclpy.node import Node
-from rclpy.qos import qos_profile_sensor_data
+from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy, qos_profile_sensor_data
 from nav_msgs.msg import Odometry
 from sensor_msgs.msg import Image, Imu, LaserScan
-from std_msgs.msg import Float32, Int32, String
+from std_msgs.msg import Float32, Int8, Int32, String
 
 from autorace_delta.debug_draw import compare_image, lidar_image, overlay_image, stages_image
 from autorace_delta.lane_steer import LaneSteer
@@ -36,6 +36,7 @@ PARAM_DEFAULTS = {
     'odom_topic': '/odom',
     'imu_topic': '/imu',
     'c_section_topic': '/c_section',
+    'c_section_type': 'int32',
     'angular_error_topic': '/delta/angular_error',
     'parking_status_topic': '/delta/parking_status',
     'debug_overlay_topic': '/delta/debug/overlay',
@@ -164,12 +165,28 @@ class DeltaNode(Node):
         self.create_subscription(LaserScan, str(self._p['scan_topic']), self._on_scan, qos_profile_sensor_data)
         self.create_subscription(Odometry, str(self._p['odom_topic']), self._on_odom, 10)
         self.create_subscription(Imu, str(self._p['imu_topic']), self._on_imu, qos_profile_sensor_data)
-        self.create_subscription(Int32, str(self._p['c_section_topic']), self._on_section, 10)
+        # The robot classifier latches /classifier/c_section as Int8.
+        # Simulation keeps the harness topic /c_section as Int32.
+        section_type = str(self._p['c_section_type']).strip().lower()
+        if section_type == 'int8':
+            section_msg = Int8
+            section_qos = QoSProfile(
+                reliability=ReliabilityPolicy.RELIABLE,
+                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                history=HistoryPolicy.KEEP_LAST,
+                depth=1,
+            )
+        else:
+            section_msg = Int32
+            section_qos = 10
+        self.create_subscription(
+            section_msg, str(self._p['c_section_topic']), self._on_section, section_qos
+        )
         self.get_logger().info(
             'delta ready: angular error only; positive error means turn left'
         )
 
-    def _on_section(self, msg: Int32) -> None:
+    def _on_section(self, msg) -> None:
         nxt = int(msg.data)
         if nxt != PARKING and self._section == PARKING:
             self._park.reset()

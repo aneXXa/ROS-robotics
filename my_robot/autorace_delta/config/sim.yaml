@@ -13,6 +13,7 @@ delta:
     odom_topic: /odom
     imu_topic: /imu
     c_section_topic: /c_section
+    c_section_type: int32
     angular_error_topic: /delta/angular_error
     parking_status_topic: /delta/parking_status
     debug_overlay_topic: /delta/debug/overlay
