@@ -10,6 +10,8 @@ delta:
 
     image_topic: /camera/image_raw
     scan_topic: /scan
+    odom_topic: /odom
+    imu_topic: /imu
     c_section_topic: /c_section
     angular_error_topic: /delta/angular_error
     parking_status_topic: /delta/parking_status
@@ -90,6 +92,18 @@ delta:
     curve_turn_norm_px: 46.0
     curve_turn_gain: 0.85
     curve_hold_gain: 0.40
+    # Ordinary corners: enter from the white edge, hold about 90 deg of yaw.
+    # The closing corner may extend to 180 deg while the white edge still bends.
+    # Zigzag reverses before that angle and is followed from the white line only.
+    turn_enter_px: 16.0
+    turn_straight_px: 10.0
+    turn_enter_frames: 3
+    turn_exit_frames: 4
+    turn_hold_error: 0.42
+    turn_white_gain: 0.55
+    turn_bend_norm_px: 40.0
+    zigzag_bend_gain: 0.55
+    zigzag_abort_deg: 55.0
 
     bricks_front_m: 0.88
     bricks_bias: 0.42

@@ -79,7 +79,12 @@ def overlay_image(
                 tipLength=0.08,
             )
     cv2.line(img, (0, vision.near_y), (img.shape[1] - 1, vision.near_y), (80, 80, 80), 1)
-    mode = 'curve' if vision.curve_mode else 'straight'
+    if 'turn TURN' in reason or 'turn ZIGZAG' in reason:
+        mode = 'white-only turn'
+    elif vision.curve_mode:
+        mode = 'curve'
+    else:
+        mode = 'straight'
     lines = [
         f'C_Section={section} err={error:+.3f} park={park_status} {mode}',
         (

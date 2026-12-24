@@ -10,6 +10,8 @@ delta:
 
     image_topic: /camera/image_raw
     scan_topic: /scan
+    odom_topic: /odom
+    imu_topic: /ap/imu/experimental/data
     c_section_topic: /c_section
     angular_error_topic: /delta/angular_error
     parking_status_topic: /delta/parking_status
@@ -82,6 +84,15 @@ delta:
     curve_turn_norm_px: 56.0
     curve_turn_gain: 0.85
     curve_hold_gain: 0.40
+    turn_enter_px: 18.0
+    turn_straight_px: 12.0
+    turn_enter_frames: 3
+    turn_exit_frames: 4
+    turn_hold_error: 0.42
+    turn_white_gain: 0.55
+    turn_bend_norm_px: 48.0
+    zigzag_bend_gain: 0.55
+    zigzag_abort_deg: 55.0
 
     bricks_front_m: 0.88
     bricks_bias: 0.42

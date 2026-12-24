@@ -8,12 +8,14 @@ import rclpy
 from cv_bridge import CvBridge
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
-from sensor_msgs.msg import Image, LaserScan
+from nav_msgs.msg import Odometry
+from sensor_msgs.msg import Image, Imu, LaserScan
 from std_msgs.msg import Float32, Int32, String
 
 from autorace_delta.debug_draw import compare_image, lidar_image, overlay_image, stages_image
 from autorace_delta.lidar import LidarSituation, analyze_scan
 from autorace_delta.parking import APPROACH, DONE, NOT_PARKING, SEEK, ParkingManeuver
+from autorace_delta.turn import LINE, TurnController, yaw_from_quat
 from autorace_delta.vision import DeltaVision, VisionDebug
 
 # C_Section flags. Values are sequential: BRICKS, then FREE_MOVE, then PARKING.
@@ -30,6 +32,8 @@ FINISH = 12
 PARAM_DEFAULTS = {
     'image_topic': '/camera/image_raw',
     'scan_topic': '/scan',
+    'odom_topic': '/odom',
+    'imu_topic': '/imu',
     'c_section_topic': '/c_section',
     'angular_error_topic': '/delta/angular_error',
     'parking_status_topic': '/delta/parking_status',
@@ -92,6 +96,15 @@ PARAM_DEFAULTS = {
     'curve_turn_norm_px': 46.0,
     'curve_turn_gain': 0.85,
     'curve_hold_gain': 0.40,
+    'turn_enter_px': 16.0,
+    'turn_straight_px': 10.0,
+    'turn_enter_frames': 3,
+    'turn_exit_frames': 4,
+    'turn_hold_error': 0.42,
+    'turn_white_gain': 0.55,
+    'turn_bend_norm_px': 40.0,
+    'zigzag_bend_gain': 0.55,
+    'zigzag_abort_deg': 55.0,
     'bricks_front_m': 0.88,
     'bricks_bias': 0.42,
     'bricks_keep_line': 0.70,
@@ -123,10 +136,15 @@ class DeltaNode(Node):
         # use_sim_time comes from the launch file or the parameter file.
         self._vision = DeltaVision(self._p)
         self._park = ParkingManeuver(self._p)
+        self._turn = TurnController(self._p)
         self._section = AWAITING_START
         self._lidar: Optional[LidarSituation] = None
         self._error = 0.0
         self._last_image: Optional[object] = None
+        self._odom_yaw: Optional[float] = None
+        self._imu_yaw: Optional[float] = None
+        self._odom_time = 0.0
+        self._imu_time = 0.0
 
         self._pub_err = self.create_publisher(Float32, str(self._p['angular_error_topic']), 10)
         self._pub_park = self.create_publisher(Int32, str(self._p['parking_status_topic']), 10)
@@ -138,6 +156,8 @@ class DeltaNode(Node):
 
         self.create_subscription(Image, str(self._p['image_topic']), self._on_image, qos_profile_sensor_data)
         self.create_subscription(LaserScan, str(self._p['scan_topic']), self._on_scan, qos_profile_sensor_data)
+        self.create_subscription(Odometry, str(self._p['odom_topic']), self._on_odom, 10)
+        self.create_subscription(Imu, str(self._p['imu_topic']), self._on_imu, qos_profile_sensor_data)
         self.create_subscription(Int32, str(self._p['c_section_topic']), self._on_section, 10)
         self.get_logger().info(
             'delta ready: angular error only; positive error means turn left'
@@ -149,7 +169,29 @@ class DeltaNode(Node):
             self._park.reset()
         if nxt == PARKING and self._section != PARKING:
             self._park.reset()
+            self._turn.reset()
         self._section = nxt
+
+    def _now(self) -> float:
+        return self.get_clock().now().nanoseconds * 1e-9
+
+    def _on_odom(self, msg: Odometry) -> None:
+        q = msg.pose.pose.orientation
+        self._odom_yaw = yaw_from_quat(q.x, q.y, q.z, q.w)
+        self._odom_time = self._now()
+
+    def _on_imu(self, msg: Imu) -> None:
+        q = msg.orientation
+        self._imu_yaw = yaw_from_quat(q.x, q.y, q.z, q.w)
+        self._imu_time = self._now()
+
+    def _yaw(self) -> Optional[float]:
+        now = self._now()
+        if self._odom_yaw is not None and now - self._odom_time < 0.5:
+            return self._odom_yaw
+        if self._imu_yaw is not None and now - self._imu_time < 0.5:
+            return self._imu_yaw
+        return None
 
     def _on_scan(self, msg: LaserScan) -> None:
         self._lidar = analyze_scan(
@@ -219,13 +261,23 @@ class DeltaNode(Node):
             reason = reason + '; parking done, follow the lane'
         elif self._section == BRICKS:
             raw, reason = self._bricks(vision)
+            turned = self._turn.step(vision, self._yaw(), self._section, raw)
+            if turned.state != LINE:
+                raw = turned.error
+                reason = turned.reason
         else:
             raw = vision.raw_error
             reason = vision.reason
-            if vision.curve_mode:
+            turned = self._turn.step(vision, self._yaw(), self._section, raw)
+            if turned.state != LINE:
+                raw = turned.error
+                reason = turned.reason
+            elif vision.curve_mode:
                 reason += '; curve ribbon follows the visible edges'
             elif vision.going_straight:
                 reason += '; straight correction from white-line slope and offset'
+            if turned.state == LINE:
+                reason += '; ' + turned.reason
             if self._section == AWAITING_START:
                 reason += '; AWAITING_START: error is published, wheels are not commanded by delta'
 
