@@ -48,6 +48,13 @@ class VisionDebug:
     bay_blue_center: float
     bay_blue_cx: Optional[float]
     reason: str
+    crop_top: int = 0
+    crop_bottom: int = 0
+    crop_near_left: int = 0
+    crop_far_left: int = 0
+    crop_near_right: int = 0
+    crop_far_right: int = 0
+    crop_open: int = 0
 
 
 def _runs(xs: np.ndarray, gap: int = 3) -> List[Tuple[int, int]]:
@@ -133,17 +140,109 @@ class DeltaVision:
                     cleaned[y, a:b + 1] = 255
         return cleaned
 
-    def _white_inner(self, white: np.ndarray, value: np.ndarray, y: int) -> Optional[float]:
+    def _param_frac(self, key: str, fallback: str, default: float) -> float:
+        if key in self.p and self.p[key] is not None:
+            return float(self.p[key])
+        if fallback in self.p and self.p[fallback] is not None:
+            return float(self.p[fallback])
+        return float(default)
+
+    def crop_window(self, h: int, w: int) -> Tuple[int, int, int, int, int, int, int]:
+        """Return crop_top, crop_bottom, open_y, near_left, far_left, near_right, far_right.
+
+        Fractions are of the full camera frame. Far bounds apply on the top crop
+        row. The window opens to the near bounds at crop_open_frac, then stays
+        open down to the bottom crop row. The current lane edges reach the image
+        border before the bottom of the old search band, so the near bounds stay
+        wide and the far bounds hide a neighboring lane.
+        """
+        top_f = self._param_frac('crop_top_frac', 'roi_top_frac', 0.46)
+        bot_f = self._param_frac('crop_bottom_frac', 'roi_bottom_frac', 0.70)
+        open_f = float(self.p.get('crop_open_frac', bot_f))
+        near_left_f = float(self.p.get('crop_left_frac', 0.0))
+        far_left_f = float(self.p.get('crop_far_left_frac', near_left_f))
+        near_right_f = float(self.p.get('crop_right_frac', 1.0))
+        far_right_f = float(self.p.get('crop_far_right_frac', near_right_f))
+        top = int(round(h * min(max(top_f, 0.0), 0.95)))
+        bot = int(round(h * min(max(bot_f, top_f + 0.02), 1.0)))
+        open_y = int(round(h * min(max(open_f, top_f + 0.02), bot_f)))
+        open_y = int(min(max(open_y, top + 1), bot))
+        near_left = int(round(w * min(max(near_left_f, 0.0), 0.90)))
+        far_left = int(round(w * min(max(far_left_f, 0.0), 0.90)))
+        near_right = int(round(w * min(max(near_right_f, 0.10), 1.0)))
+        far_right = int(round(w * min(max(far_right_f, 0.10), 1.0)))
+        if far_left >= far_right - 8:
+            far_right = min(w, far_left + 8)
+        if near_left >= near_right - 8:
+            near_right = min(w, near_left + 8)
+        return top, bot, open_y, near_left, far_left, near_right, far_right
+
+    def _row_crop_x(
+        self,
+        y: int,
+        top: int,
+        open_y: int,
+        near_left: int,
+        far_left: int,
+        near_right: int,
+        far_right: int,
+    ) -> Tuple[int, int]:
+        if y >= open_y:
+            left, right = near_left, near_right
+        else:
+            span = max(open_y - top, 1)
+            t = min(1.0, max(0.0, (float(y) - float(top)) / float(span)))
+            left = int(round((1.0 - t) * far_left + t * near_left))
+            right = int(round((1.0 - t) * far_right + t * near_right))
+        if right <= left + 8:
+            right = left + 8
+        return left, right
+
+    def _apply_crop(
+        self,
+        mask: np.ndarray,
+        top: int,
+        bot: int,
+        open_y: int,
+        near_left: int,
+        far_left: int,
+        near_right: int,
+        far_right: int,
+    ) -> None:
+        h, w = mask.shape
+        mask[:top, :] = 0
+        mask[bot:, :] = 0
+        for y in range(top, min(bot, h)):
+            left, right = self._row_crop_x(
+                y, top, open_y, near_left, far_left, near_right, far_right
+            )
+            if left > 0:
+                mask[y, :left] = 0
+            if right < w:
+                mask[y, right:] = 0
+
+    def _white_inner(
+        self,
+        white: np.ndarray,
+        value: np.ndarray,
+        y: int,
+        x_lo: int = 0,
+        x_hi: Optional[int] = None,
+    ) -> Optional[float]:
         w = white.shape[1]
+        if x_hi is None:
+            x_hi = w
         max_w = int(self.p.get('max_line_width_px', 36))
         min_w = int(self.p.get('min_line_width_px', 3))
         dark = float(self.p.get('road_dark_v', 130))
         chosen = None
         for a, b in _runs(np.flatnonzero(white[y] > 0)):
+            if a < x_lo or a >= x_hi:
+                continue
             width = b - a + 1
             if width < min_w or width > max_w:
                 continue
-            left = max(0, a - 14)
+            left = max(x_lo, a - 14)
             if a - left < 4:
                 continue
             if float(np.median(value[y, left:a])) > dark:
@@ -154,12 +253,23 @@ class DeltaVision:
             chosen = float(a)
         return chosen
 
-    def _yellow_inner(self, yellow: np.ndarray, value: np.ndarray, y: int) -> Optional[float]:
+    def _yellow_inner(
+        self,
+        yellow: np.ndarray,
+        value: np.ndarray,
+        y: int,
+        x_lo: int = 0,
+        x_hi: Optional[int] = None,
+    ) -> Optional[float]:
         w = yellow.shape[1]
+        if x_hi is None:
+            x_hi = w
         max_w = int(self.p.get('max_line_width_px', 36)) + 6
         min_w = int(self.p.get('min_line_width_px', 3))
         dark = float(self.p.get('road_dark_v', 130))
         for a, b in _runs(np.flatnonzero(yellow[y] > 0)):
+            if b < x_lo or b >= x_hi:
+                continue
             width = b - a + 1
             if width < min_w or width > max_w:
                 continue
@@ -255,20 +365,34 @@ class DeltaVision:
         yellow_clean = cv2.bitwise_and(yellow, cv2.bitwise_not(yellow_horiz))
 
         h, w = white.shape
-        y0 = int(h * float(self.p.get('roi_top_frac', 0.46)))
-        y1 = int(h * float(self.p.get('roi_bottom_frac', 0.70)))
-        # A short visible segment can fall between sparse rows. Scan the ROI.
+        # Horizontal bars are measured on the full frame, then the crop hides
+        # neighboring lane paint and the surroundings above and below the road.
+        crop_top, crop_bot, crop_open, near_left, far_left, near_right, far_right = self.crop_window(h, w)
+        self._apply_crop(
+            white_clean, crop_top, crop_bot, crop_open, near_left, far_left, near_right, far_right
+        )
+        self._apply_crop(
+            yellow_clean, crop_top, crop_bot, crop_open, near_left, far_left, near_right, far_right
+        )
+        y0 = crop_top
+        y1 = crop_bot
+        # A short visible segment can fall between sparse rows. Scan the crop.
         row_count = max(int(self.p.get('lane_rows', 10)), max(1, y1 - y0))
         rows = np.linspace(y0, max(y0, y1 - 1), num=row_count, dtype=int)
         value = hsv[:, :, 2]
         white_pts: List[Point] = []
         yellow_pts: List[Point] = []
         for y in rows:
+            x_lo, x_hi = self._row_crop_x(
+                int(y), crop_top, crop_open, near_left, far_left, near_right, far_right
+            )
             # A wide horizontal bar on this row is a stop or parking mark, not the road edge.
-            if float(np.count_nonzero(horiz[y])) > 0.22 * w:
+            # Count only the crop, so a bar outside the lane window does not drop the row.
+            crop_w = max(x_hi - x_lo, 1)
+            if float(np.count_nonzero(horiz[int(y), x_lo:x_hi])) > 0.22 * crop_w:
                 continue
-            wx = self._white_inner(white_clean, value, int(y))
-            yx = self._yellow_inner(yellow_clean, value, int(y))
+            wx = self._white_inner(white_clean, value, int(y), x_lo, x_hi)
+            yx = self._yellow_inner(yellow_clean, value, int(y), x_lo, x_hi)
             if wx is not None:
                 white_pts.append((wx, float(y)))
             if yx is not None:
@@ -291,6 +415,7 @@ class DeltaVision:
             True,
         )
         near_y = int(h * float(self.p.get('near_row_frac', 0.62)))
+        near_y = int(min(max(near_y, y0), max(y0, y1 - 1)))
 
         heading = 0.0
         lateral = 0.0
@@ -416,4 +541,11 @@ class DeltaVision:
             bay_blue_center=self._bay_blue_center(hsv),
             bay_blue_cx=self._bay_blue_cx(hsv),
             reason='; '.join(reasons),
+            crop_top=crop_top,
+            crop_bottom=crop_bot,
+            crop_near_left=near_left,
+            crop_far_left=far_left,
+            crop_near_right=near_right,
+            crop_far_right=far_right,
+            crop_open=crop_open,
         )

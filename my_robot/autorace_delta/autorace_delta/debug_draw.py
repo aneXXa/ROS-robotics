@@ -28,6 +28,24 @@ def _draw_fit(img: np.ndarray, fit: LineFit, color: tuple[int, int, int], y0: in
         cv2.circle(img, (int(x), int(y)), 3, color, -1)
 
 
+def _draw_crop(img: np.ndarray, vision: VisionDebug) -> None:
+    h, w = img.shape[:2]
+    y0 = int(vision.crop_top or int(0.42 * h))
+    y1 = int(vision.crop_bottom or int(0.74 * h))
+    y_open = int(vision.crop_open or y1)
+    far_left = int(vision.crop_far_left)
+    near_left = int(vision.crop_near_left)
+    far_right = int(vision.crop_far_right or w)
+    near_right = int(vision.crop_near_right or w)
+    color = (255, 128, 0)
+    cv2.line(img, (far_left, y0), (near_left, y_open), color, 1)
+    cv2.line(img, (near_left, y_open), (near_left, y1), color, 1)
+    cv2.line(img, (far_right - 1, y0), (near_right - 1, y_open), color, 1)
+    cv2.line(img, (near_right - 1, y_open), (near_right - 1, y1), color, 1)
+    cv2.line(img, (far_left, y0), (far_right - 1, y0), color, 1)
+    cv2.line(img, (near_left, y1), (near_right - 1, y1), color, 1)
+
+
 def overlay_image(
     bgr: np.ndarray,
     vision: VisionDebug,
@@ -38,8 +56,9 @@ def overlay_image(
 ) -> np.ndarray:
     img = bgr.copy()
     h, _w = img.shape[:2]
-    y0 = int(0.42 * h)
-    y1 = int(0.74 * h)
+    y0 = int(vision.crop_top or int(0.42 * h))
+    y1 = int(vision.crop_bottom or int(0.74 * h))
+    _draw_crop(img, vision)
     _draw_fit(img, vision.ref_white, (0, 255, 255), y0, y1)
     _draw_fit(img, vision.white_fit, (255, 255, 255), y0, y1)
     _draw_fit(img, vision.ref_yellow, (0, 180, 255), y0, y1)
@@ -71,7 +90,7 @@ def stages_image(vision: VisionDebug) -> np.ndarray:
         (8, 18, 'white mask'),
         (white.shape[1] + 8, 18, 'yellow mask'),
         (8, white.shape[0] + 18, 'horizontal marks removed'),
-        (white.shape[1] + 8, white.shape[0] + 18, 'kept road edges'),
+        (white.shape[1] + 8, white.shape[0] + 18, 'kept road edges inside crop'),
     ]
     for x, y, text in labels:
         cv2.putText(mosaic, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)
@@ -81,8 +100,9 @@ def stages_image(vision: VisionDebug) -> np.ndarray:
 def compare_image(bgr: np.ndarray, vision: VisionDebug) -> np.ndarray:
     img = bgr.copy()
     h, w = img.shape[:2]
-    y0 = int(0.42 * h)
-    y1 = int(0.74 * h)
+    y0 = int(vision.crop_top or int(0.42 * h))
+    y1 = int(vision.crop_bottom or int(0.74 * h))
+    _draw_crop(img, vision)
     _draw_fit(img, vision.ref_white, (0, 255, 255), y0, y1)
     _draw_fit(img, vision.white_fit, (255, 0, 255), y0, y1)
     if vision.white_fit.ok:

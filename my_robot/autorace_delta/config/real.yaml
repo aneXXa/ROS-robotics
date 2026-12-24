@@ -29,6 +29,18 @@ delta:
     center_heading_norm_px: 60.0
     ema_alpha: 0.45
 
+    # Crop window, fractions of the camera frame. Recheck on the first real frame.
+    # Vertical crop hides the background. Far left/right hide a neighboring lane
+    # in the distance. The window opens by crop_open_frac. Near left/right stay
+    # open because the current edges sit close to the image border.
+    crop_top_frac: 0.48
+    crop_bottom_frac: 0.68
+    crop_open_frac: 0.58
+    crop_left_frac: 0.00
+    crop_far_left_frac: 0.10
+    crop_right_frac: 1.00
+    crop_far_right_frac: 0.94
+
     roi_top_frac: 0.48
     roi_bottom_frac: 0.68
     lane_rows: 48

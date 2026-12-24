@@ -31,6 +31,21 @@ delta:
     center_heading_norm_px: 40.0
     ema_alpha: 0.45
 
+    # Crop window, fractions of the camera frame.
+    # Vertical: raise crop_top_frac to hide the next road section and the
+    # background. Lower crop_bottom_frac to hide the near bumper and floor.
+    # Horizontal: far_* is the bound on crop_top_frac. The window opens to
+    # crop_left_frac / crop_right_frac at crop_open_frac, then stays there.
+    # Near bounds stay open because the current edges reach the image border.
+    # Far bounds hide a neighboring yellow on the left and white on the right.
+    crop_top_frac: 0.46
+    crop_bottom_frac: 0.70
+    crop_open_frac: 0.58
+    crop_left_frac: 0.00
+    crop_far_left_frac: 0.27
+    crop_right_frac: 1.00
+    crop_far_right_frac: 0.74
+
     roi_top_frac: 0.46
     roi_bottom_frac: 0.70
     lane_rows: 48
