@@ -78,6 +78,18 @@ delta:
 
     horiz_bar_width_frac: 0.28
     stop_bar_open_px: 28
+    # Stop and cross bars are wide and short. Lane edges stay thin on each row.
+    horiz_close_px: 11
+    horiz_bar_max_height_px: 26
+    horiz_bar_aspect: 3.0
+    horiz_run_min_px: 32
+    horiz_bar_dilate_px: 3
+    edge_track_jump_px: 22.0
+    # FREE_MOVE ribbon: edge travel from the near band to the far band.
+    curve_travel_px: 18.0
+    curve_turn_norm_px: 46.0
+    curve_turn_gain: 0.85
+    curve_hold_gain: 0.40
 
     bricks_front_m: 0.88
     bricks_bias: 0.42

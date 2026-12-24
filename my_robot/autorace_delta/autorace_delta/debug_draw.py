@@ -63,11 +63,30 @@ def overlay_image(
     _draw_fit(img, vision.white_fit, (255, 255, 255), y0, y1)
     _draw_fit(img, vision.ref_yellow, (0, 180, 255), y0, y1)
     _draw_fit(img, vision.yellow_fit, (0, 220, 255), y0, y1)
+    if vision.curve_mode:
+        for near_x, far_x, color in (
+            (vision.white_near_x, vision.white_far_x, (255, 255, 255)),
+            (vision.yellow_near_x, vision.yellow_far_x, (0, 220, 255)),
+        ):
+            if near_x is None or far_x is None:
+                continue
+            cv2.arrowedLine(
+                img,
+                (int(round(near_x)), int(vision.near_y)),
+                (int(round(far_x)), int(y0 + 8)),
+                color,
+                2,
+                tipLength=0.08,
+            )
     cv2.line(img, (0, vision.near_y), (img.shape[1] - 1, vision.near_y), (80, 80, 80), 1)
+    mode = 'curve' if vision.curve_mode else 'straight'
     lines = [
-        f'C_Section={section} err={error:+.3f} park={park_status}',
-        f'straight={vision.going_straight} heading={vision.heading_term:+.3f} lat={vision.lateral_term:+.3f}',
-        reason[:90],
+        f'C_Section={section} err={error:+.3f} park={park_status} {mode}',
+        (
+            f'straight={vision.going_straight} heading={vision.heading_term:+.3f} '
+            f'lat={vision.lateral_term:+.3f} turn={vision.curve_turn:+.3f} hold={vision.edge_hold:+.3f}'
+        ),
+        reason[:140],
     ]
     y = 18
     for text in lines:
@@ -90,7 +109,11 @@ def stages_image(vision: VisionDebug) -> np.ndarray:
         (8, 18, 'white mask'),
         (white.shape[1] + 8, 18, 'yellow mask'),
         (8, white.shape[0] + 18, 'horizontal marks removed'),
-        (white.shape[1] + 8, white.shape[0] + 18, 'kept road edges inside crop'),
+        (
+            white.shape[1] + 8,
+            white.shape[0] + 18,
+            'kept marks, parking/door' if vision.kept_white_marks else 'kept road edges inside crop',
+        ),
     ]
     for x, y, text in labels:
         cv2.putText(mosaic, text, (x, y), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 255, 0), 1, cv2.LINE_AA)

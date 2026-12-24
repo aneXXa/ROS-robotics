@@ -82,6 +82,16 @@ PARAM_DEFAULTS = {
     'yellow_v_high': 255,
     'horiz_bar_width_frac': 0.28,
     'stop_bar_open_px': 28,
+    'horiz_close_px': 11,
+    'horiz_bar_max_height_px': 26,
+    'horiz_bar_aspect': 3.0,
+    'horiz_run_min_px': 32,
+    'horiz_bar_dilate_px': 3,
+    'edge_track_jump_px': 22.0,
+    'curve_travel_px': 18.0,
+    'curve_turn_norm_px': 46.0,
+    'curve_turn_gain': 0.85,
+    'curve_hold_gain': 0.40,
     'bricks_front_m': 0.88,
     'bricks_bias': 0.42,
     'bricks_keep_line': 0.70,
@@ -186,7 +196,7 @@ class DeltaNode(Node):
         except Exception as exc:  # noqa: BLE001
             self.get_logger().warning(f'cv_bridge: {exc}')
             return
-        vision = self._vision.process(bgr)
+        vision = self._vision.process(bgr, section=self._section)
         park_status = NOT_PARKING
         if self._section == PARKING and self._park.status != DONE:
             pout = self._park.step(vision, self._lidar)
@@ -212,7 +222,9 @@ class DeltaNode(Node):
         else:
             raw = vision.raw_error
             reason = vision.reason
-            if vision.going_straight:
+            if vision.curve_mode:
+                reason += '; curve ribbon follows the visible edges'
+            elif vision.going_straight:
                 reason += '; straight correction from white-line slope and offset'
             if self._section == AWAITING_START:
                 reason += '; AWAITING_START: error is published, wheels are not commanded by delta'

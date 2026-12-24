@@ -44,6 +44,16 @@ PARAMS = {
     'yellow_v_low': 140, 'yellow_v_high': 255,
     'horiz_bar_width_frac': 0.28,
     'stop_bar_open_px': 28,
+    'horiz_close_px': 11,
+    'horiz_bar_max_height_px': 26,
+    'horiz_bar_aspect': 3.0,
+    'horiz_run_min_px': 32,
+    'horiz_bar_dilate_px': 3,
+    'edge_track_jump_px': 22.0,
+    'curve_travel_px': 18.0,
+    'curve_turn_norm_px': 46.0,
+    'curve_turn_gain': 0.85,
+    'curve_hold_gain': 0.40,
 }
 
 
@@ -124,6 +134,78 @@ def test_neighbor_white_outside_the_crop_is_ignored():
     assert neighbor.used_white and neighbor.white_fit.ok
     assert abs(neighbor.white_fit.slope - plain.white_fit.slope) < 0.2
     assert abs(neighbor.raw_error - plain.raw_error) < 0.08
+
+
+def _yellow_stack() -> np.ndarray:
+    img = _road()
+    # Several near-horizontal yellow stripes, the pattern left on the mask
+    # when a stop or cross bar breaks into stacked fragments.
+    for y in range(248, 292, 7):
+        img[y:y + 4, 190:455] = (0, 220, 255)
+    return img
+
+
+def _curve(left: bool) -> np.ndarray:
+    img = np.zeros((480, 640, 3), np.uint8)
+    img[:] = (40, 40, 40)
+    shift = -70.0 if left else 70.0
+    for y in range(480):
+        # Near the bottom the edges match the straight reference. Farther up
+        # both edges travel sideways, as they do through a bend.
+        t = min(1.0, max(0.0, (320.0 - float(y)) / 90.0))
+        wx = int(round(-281.4 + 3.039 * y + shift * t))
+        yx = int(round(941.0 - 3.139 * y + shift * t))
+        if 0 <= wx < 640:
+            img[y, max(0, wx - 6):min(640, wx + 7)] = (245, 245, 245)
+        if 0 <= yx < 640:
+            img[y, max(0, yx - 6):min(640, yx + 7)] = (0, 220, 255)
+    return img
+
+
+def test_stacked_yellow_bars_do_not_steer():
+    vision = DeltaVision(PARAMS)
+    plain = vision.process(_road(), section=3)
+    stacked = vision.process(_yellow_stack(), section=3)
+    band = stacked.yellow_clean[248:292, 190:455]
+    assert int(np.count_nonzero(band)) < 40
+    assert stacked.used_yellow and stacked.yellow_fit.ok
+    assert abs(stacked.yellow_fit.slope - plain.yellow_fit.slope) < 0.25
+    assert abs(stacked.raw_error - plain.raw_error) < 0.12
+
+
+def test_white_stop_bar_is_kept_on_parking_and_door_but_does_not_steer():
+    vision = DeltaVision(PARAMS)
+    plain = vision.process(_road())
+    parked = vision.process(_road(stop=True), section=8)
+    door = vision.process(_road(stop=True), section=10)
+    ignored = vision.process(_road(stop=True), section=3)
+    bar = (slice(274, 287), slice(180, 460))
+    assert int(np.count_nonzero(parked.white_clean[bar])) > 200
+    assert int(np.count_nonzero(door.white_clean[bar])) > 200
+    assert int(np.count_nonzero(ignored.white_clean[bar])) < 40
+    assert parked.kept_white_marks and door.kept_white_marks
+    assert not ignored.kept_white_marks
+    assert abs(parked.raw_error - plain.raw_error) < 0.10
+    assert abs(ignored.raw_error - plain.raw_error) < 0.10
+
+
+def test_left_curve_on_free_move_turns_left():
+    vision = DeltaVision(PARAMS)
+    bent = vision.process(_curve(left=True), section=3)
+    straight = vision.process(_road(), section=3)
+    assert bent.curve_mode
+    assert bent.used_white and bent.used_yellow
+    assert bent.raw_error > 0.18
+    assert bent.raw_error > straight.raw_error + 0.15
+    assert 'curve ribbon' in bent.reason
+
+
+def test_right_curve_on_free_move_turns_right():
+    vision = DeltaVision(PARAMS)
+    bent = vision.process(_curve(left=False), section=5)
+    assert bent.curve_mode
+    assert bent.raw_error < -0.18
+    assert 'curve ribbon' in bent.reason
 
 
 def test_bright_surroundings_do_not_become_the_white_edge():

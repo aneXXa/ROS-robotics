@@ -1,4 +1,4 @@
-"""Extract road-edge lines and compare them with a straight reference."""
+"""Extract road-edge lines and steer from a straight reference or a curve ribbon."""
 
 from __future__ import annotations
 
@@ -55,6 +55,15 @@ class VisionDebug:
     crop_near_right: int = 0
     crop_far_right: int = 0
     crop_open: int = 0
+    curve_mode: bool = False
+    curve_turn: float = 0.0
+    edge_hold: float = 0.0
+    white_near_x: Optional[float] = None
+    white_far_x: Optional[float] = None
+    yellow_near_x: Optional[float] = None
+    yellow_far_x: Optional[float] = None
+    kept_white_marks: bool = False
+    section: int = 0
 
 
 def _runs(xs: np.ndarray, gap: int = 3) -> List[Tuple[int, int]]:
@@ -125,20 +134,67 @@ class DeltaVision:
         ], np.uint8)
         return cv2.inRange(hsv, lo, hi)
 
-    def _horizontal_bars(self, white: np.ndarray) -> np.ndarray:
-        h, w = white.shape
-        k = max(12, int(self.p.get('stop_bar_open_px', 28)))
-        kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (k, 3))
-        horiz = cv2.morphologyEx(white, cv2.MORPH_OPEN, kernel)
-        # Drop short leftovers. A stop or parking bar is wide.
+    def _horizontal_bars(self, mask: np.ndarray) -> np.ndarray:
+        """Mark stop and cross bars. A lane edge stays: it is thin on each row.
+
+        A bar is wide across the image and short down the image. Stacked yellow
+        stripes are joined along x first, then kept when the occupied rows stay
+        short or each row is filled by a long run. The result is dilated so
+        broken fringe pixels leave the edge mask with the bar.
+        """
+        h, w = mask.shape
+        close_w = max(7, int(self.p.get('horiz_close_px', 11)))
+        closed = cv2.morphologyEx(
+            mask,
+            cv2.MORPH_CLOSE,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (close_w, 1)),
+        )
+        count, labels, stats, _ = cv2.connectedComponentsWithStats(
+            (closed > 0).astype(np.uint8), connectivity=8
+        )
+        found = np.zeros_like(mask)
         min_width = float(self.p.get('horiz_bar_width_frac', 0.28)) * w
-        cleaned = np.zeros_like(horiz)
+        max_height = int(self.p.get('horiz_bar_max_height_px', 26))
+        min_aspect = float(self.p.get('horiz_bar_aspect', 3.0))
+        for idx in range(1, count):
+            x, y, bw, bh, _area = stats[idx]
+            if bw < min_width:
+                continue
+            if bw < min_aspect * max(int(bh), 1):
+                continue
+            rows = labels[y:y + bh, x:x + bw] == idx
+            row_widths = rows.sum(axis=1)
+            occupied = row_widths[row_widths > 0]
+            if occupied.size == 0:
+                continue
+            median_row = float(np.median(occupied))
+            # A curved lane edge can have a wide box, but each row stays narrow.
+            if bh > max_height and median_row < 0.42 * bw:
+                continue
+            if median_row < 0.28 * bw and bh > 10:
+                continue
+            found[labels == idx] = 255
+
+        run_min = int(self.p.get('horiz_run_min_px', 32))
         for y in range(h):
-            xs = np.flatnonzero(horiz[y] > 0)
-            for a, b in _runs(xs, 4):
-                if (b - a + 1) >= min_width:
-                    cleaned[y, a:b + 1] = 255
-        return cleaned
+            xs = np.flatnonzero(closed[y] > 0)
+            long_runs = [(a, b) for a, b in _runs(xs, 4) if (b - a + 1) >= run_min]
+            if not long_runs:
+                continue
+            span = long_runs[-1][1] - long_runs[0][0] + 1
+            covered = sum(b - a + 1 for a, b in long_runs)
+            if span < min_width and covered < 0.70 * min_width:
+                continue
+            for a, b in long_runs:
+                found[y, a:b + 1] = 255
+
+        dilate_px = max(1, int(self.p.get('horiz_bar_dilate_px', 3)))
+        found = cv2.dilate(
+            found,
+            cv2.getStructuringElement(cv2.MORPH_RECT, (2 * dilate_px + 1, 2 * dilate_px + 1)),
+        )
+        neighborhood = cv2.dilate(mask, np.ones((3, 3), np.uint8))
+        return cv2.bitwise_and(found, neighborhood)
 
     def _param_frac(self, key: str, fallback: str, default: float) -> float:
         if key in self.p and self.p[key] is not None:
@@ -221,21 +277,21 @@ class DeltaVision:
             if right < w:
                 mask[y, right:] = 0
 
-    def _white_inner(
+    def _white_candidates(
         self,
         white: np.ndarray,
         value: np.ndarray,
         y: int,
-        x_lo: int = 0,
-        x_hi: Optional[int] = None,
-    ) -> Optional[float]:
+        x_lo: int,
+        x_hi: int,
+        loose_side: bool,
+    ) -> List[float]:
         w = white.shape[1]
-        if x_hi is None:
-            x_hi = w
         max_w = int(self.p.get('max_line_width_px', 36))
         min_w = int(self.p.get('min_line_width_px', 3))
         dark = float(self.p.get('road_dark_v', 130))
-        chosen = None
+        side = 0.18 if loose_side else 0.38
+        found: List[float] = []
         for a, b in _runs(np.flatnonzero(white[y] > 0)):
             if a < x_lo or a >= x_hi:
                 continue
@@ -247,11 +303,59 @@ class DeltaVision:
                 continue
             if float(np.median(value[y, left:a])) > dark:
                 continue
-            # Outer road edge stays on the right half while the car is on the lane.
-            if a < int(0.38 * w):
+            # On a straight the outer edge stays on the right half. A tracked
+            # curve may carry that edge left, so the gate only seeds the track.
+            if a < int(side * w):
                 continue
-            chosen = float(a)
-        return chosen
+            found.append(float(a))
+        return found
+
+    def _yellow_candidates(
+        self,
+        yellow: np.ndarray,
+        value: np.ndarray,
+        y: int,
+        x_lo: int,
+        x_hi: int,
+        loose_side: bool,
+    ) -> List[float]:
+        w = yellow.shape[1]
+        max_w = int(self.p.get('max_line_width_px', 36)) + 6
+        min_w = int(self.p.get('min_line_width_px', 3))
+        dark = float(self.p.get('road_dark_v', 130))
+        side = 0.82 if loose_side else 0.62
+        found: List[float] = []
+        for a, b in _runs(np.flatnonzero(yellow[y] > 0)):
+            if b < x_lo or b >= x_hi:
+                continue
+            width = b - a + 1
+            if width < min_w or width > max_w:
+                continue
+            right = min(w - 1, b + 14)
+            if right - b < 4:
+                continue
+            if float(np.median(value[y, b + 1:right + 1])) > dark:
+                continue
+            if b > int(side * w):
+                continue
+            found.append(float(b))
+        return found
+
+    def _white_inner(
+        self,
+        white: np.ndarray,
+        value: np.ndarray,
+        y: int,
+        x_lo: int = 0,
+        x_hi: Optional[int] = None,
+    ) -> Optional[float]:
+        w = white.shape[1]
+        if x_hi is None:
+            x_hi = w
+        found = self._white_candidates(white, value, y, x_lo, x_hi, False)
+        if not found:
+            return None
+        return found[-1]
 
     def _yellow_inner(
         self,
@@ -264,23 +368,25 @@ class DeltaVision:
         w = yellow.shape[1]
         if x_hi is None:
             x_hi = w
-        max_w = int(self.p.get('max_line_width_px', 36)) + 6
-        min_w = int(self.p.get('min_line_width_px', 3))
-        dark = float(self.p.get('road_dark_v', 130))
-        for a, b in _runs(np.flatnonzero(yellow[y] > 0)):
-            if b < x_lo or b >= x_hi:
-                continue
-            width = b - a + 1
-            if width < min_w or width > max_w:
-                continue
-            right = min(w - 1, b + 14)
-            if right - b < 4:
-                continue
-            if float(np.median(value[y, b + 1:right + 1])) > dark:
-                continue
-            if b > int(0.62 * w):
-                continue
-            return float(b)
+        found = self._yellow_candidates(yellow, value, y, x_lo, x_hi, False)
+        if not found:
+            return None
+        return found[0]
+
+    def _follow_edge(
+        self,
+        candidates: List[float],
+        previous: Optional[float],
+        max_jump: float,
+        seed_last: bool,
+    ) -> Optional[float]:
+        if not candidates:
+            return None
+        if previous is None:
+            return candidates[-1] if seed_last else candidates[0]
+        nearest = min(candidates, key=lambda x: abs(x - previous))
+        if abs(nearest - previous) <= max_jump:
+            return nearest
         return None
 
     def _marker_cx(self, bgr: np.ndarray) -> Optional[float]:
@@ -351,18 +457,31 @@ class DeltaVision:
             return None
         return float(xs.mean())
 
-    def process(self, bgr: np.ndarray) -> VisionDebug:
+    def process(self, bgr: np.ndarray, section: int = 0) -> VisionDebug:
         hsv = cv2.cvtColor(bgr, cv2.COLOR_BGR2HSV)
         white = self._mask(hsv, 'white')
         yellow = self._mask(hsv, 'yellow')
         kernel = np.ones((3, 3), np.uint8)
         white = cv2.morphologyEx(white, cv2.MORPH_OPEN, kernel)
         yellow = cv2.morphologyEx(yellow, cv2.MORPH_OPEN, kernel)
-        horiz = self._horizontal_bars(white)
-        white_clean = cv2.bitwise_and(white, cv2.bitwise_not(horiz))
-        # Yellow brake bars are wide and horizontal. Remove those the same way.
+        # A bend shifts the edge by several pixels each row. Close rejoins
+        # the thin diagonal that the open would otherwise break.
+        white = cv2.morphologyEx(white, cv2.MORPH_CLOSE, kernel)
+        yellow = cv2.morphologyEx(yellow, cv2.MORPH_CLOSE, kernel)
+        white_horiz = self._horizontal_bars(white)
         yellow_horiz = self._horizontal_bars(yellow)
-        yellow_clean = cv2.bitwise_and(yellow, cv2.bitwise_not(yellow_horiz))
+        # PARKING and DOOR still need the white cross marks. Steering still
+        # ignores those marks: the edge search uses a mask with the bars removed.
+        kept_white_marks = int(section) in (8, 10)
+        white_edges = cv2.bitwise_and(white, cv2.bitwise_not(white_horiz))
+        yellow_edges = cv2.bitwise_and(yellow, cv2.bitwise_not(yellow_horiz))
+        if kept_white_marks:
+            white_clean = white.copy()
+            horiz = yellow_horiz.copy()
+        else:
+            white_clean = white_edges.copy()
+            horiz = cv2.bitwise_or(white_horiz, yellow_horiz)
+        yellow_clean = yellow_edges.copy()
 
         h, w = white.shape
         # Horizontal bars are measured on the full frame, then the crop hides
@@ -374,6 +493,15 @@ class DeltaVision:
         self._apply_crop(
             yellow_clean, crop_top, crop_bot, crop_open, near_left, far_left, near_right, far_right
         )
+        self._apply_crop(
+            white_edges, crop_top, crop_bot, crop_open, near_left, far_left, near_right, far_right
+        )
+        self._apply_crop(
+            yellow_edges, crop_top, crop_bot, crop_open, near_left, far_left, near_right, far_right
+        )
+        self._apply_crop(
+            horiz, crop_top, crop_bot, crop_open, near_left, far_left, near_right, far_right
+        )
         y0 = crop_top
         y1 = crop_bot
         # A short visible segment can fall between sparse rows. Scan the crop.
@@ -382,21 +510,45 @@ class DeltaVision:
         value = hsv[:, :, 2]
         white_pts: List[Point] = []
         yellow_pts: List[Point] = []
-        for y in rows:
+        prev_white: Optional[float] = None
+        prev_yellow: Optional[float] = None
+        prev_white_y: Optional[int] = None
+        prev_yellow_y: Optional[int] = None
+        max_jump = float(self.p.get('edge_track_jump_px', 22.0)) * (w / 640.0)
+        # Walk from the near row upward so a bend is followed from the edge
+        # already under the camera, instead of a fixed half-frame gate.
+        for y in sorted((int(v) for v in rows), reverse=True):
             x_lo, x_hi = self._row_crop_x(
-                int(y), crop_top, crop_open, near_left, far_left, near_right, far_right
+                y, crop_top, crop_open, near_left, far_left, near_right, far_right
             )
-            # A wide horizontal bar on this row is a stop or parking mark, not the road edge.
-            # Count only the crop, so a bar outside the lane window does not drop the row.
+            # A wide horizontal bar on this row is a stop or cross mark, not the road edge.
             crop_w = max(x_hi - x_lo, 1)
-            if float(np.count_nonzero(horiz[int(y), x_lo:x_hi])) > 0.22 * crop_w:
+            bar_cover = float(np.count_nonzero(white_horiz[y, x_lo:x_hi]))
+            bar_cover += float(np.count_nonzero(yellow_horiz[y, x_lo:x_hi]))
+            if bar_cover > 0.22 * crop_w:
                 continue
-            wx = self._white_inner(white_clean, value, int(y), x_lo, x_hi)
-            yx = self._yellow_inner(yellow_clean, value, int(y), x_lo, x_hi)
+            white_cands = self._white_candidates(
+                white_edges, value, y, x_lo, x_hi, prev_white is not None
+            )
+            yellow_cands = self._yellow_candidates(
+                yellow_edges, value, y, x_lo, x_hi, prev_yellow is not None
+            )
+            white_gap = 1 if prev_white_y is None else max(1, prev_white_y - y)
+            yellow_gap = 1 if prev_yellow_y is None else max(1, prev_yellow_y - y)
+            wx = self._follow_edge(
+                white_cands, prev_white, max_jump + 3.5 * (white_gap - 1), True
+            )
+            yx = self._follow_edge(
+                yellow_cands, prev_yellow, max_jump + 3.5 * (yellow_gap - 1), False
+            )
             if wx is not None:
                 white_pts.append((wx, float(y)))
+                prev_white = wx
+                prev_white_y = y
             if yx is not None:
                 yellow_pts.append((yx, float(y)))
+                prev_yellow = yx
+                prev_yellow_y = y
 
         min_pts = int(self.p.get('min_fit_points', 3))
         white_fit = _fit(white_pts, min_pts)
@@ -517,6 +669,74 @@ class DeltaVision:
         if not used_white and not used_yellow:
             raw = 0.0
 
+        curve_mode = False
+        curve_turn = 0.0
+        edge_hold = 0.0
+        white_near_x: Optional[float] = None
+        white_far_x: Optional[float] = None
+        yellow_near_x: Optional[float] = None
+        yellow_far_x: Optional[float] = None
+
+        def _band(points: List[Point], y_lo: float, y_hi: float) -> Tuple[Optional[float], Optional[float]]:
+            chosen = [pt for pt in points if y_lo <= pt[1] <= y_hi]
+            if len(chosen) < 2:
+                return None, None
+            return (
+                float(np.median([pt[0] for pt in chosen])),
+                float(np.median([pt[1] for pt in chosen])),
+            )
+
+        split_y = float(crop_open)
+        white_near_x, white_near_y = _band(white_pts, split_y, float(crop_bot))
+        white_far_x, white_far_y = _band(white_pts, float(crop_top), split_y)
+        yellow_near_x, yellow_near_y = _band(yellow_pts, split_y, float(crop_bot))
+        yellow_far_x, yellow_far_y = _band(yellow_pts, float(crop_top), split_y)
+        bends: List[float] = []
+        if None not in (white_near_x, white_far_x, white_near_y, white_far_y):
+            measured = white_far_x - white_near_x
+            expected = ref_white.x_at(white_far_y) - ref_white.x_at(white_near_y)
+            bends.append(measured - expected)
+        if None not in (yellow_near_x, yellow_far_x, yellow_near_y, yellow_far_y):
+            measured = yellow_far_x - yellow_near_x
+            expected = ref_yellow.x_at(yellow_far_y) - ref_yellow.x_at(yellow_near_y)
+            bends.append(measured - expected)
+        travel = float(np.mean(bends)) if bends else 0.0
+        bend_px = float(self.p.get('curve_travel_px', 18.0)) * scale_x
+        free_move = int(section) in (3, 5, 7, 9, 11)
+        bent = abs(travel) >= bend_px
+        if (free_move or bent) and bends and (used_white or used_yellow):
+            # Edge ribbon: compare how each visible edge travels from the near
+            # band to the far band with the same travel on a straight reference.
+            # A left bend puts the far edge left of that reference, so the turn
+            # term is positive. This follows the edges, not a road center.
+            curve_mode = True
+            turn_norm = float(self.p.get('curve_turn_norm_px', 46.0)) * scale_x
+            curve_turn = -travel / max(turn_norm, 1.0)
+            holds: List[float] = []
+            if white_near_x is not None and white_near_y is not None:
+                holds.append((ref_white.x_at(white_near_y) - white_near_x) / max(lat_norm, 1.0))
+            if yellow_near_x is not None and yellow_near_y is not None:
+                holds.append((ref_yellow.x_at(yellow_near_y) - yellow_near_x) / max(lat_norm, 1.0))
+            edge_hold = float(np.mean(holds)) if holds else 0.0
+            turn_gain = float(self.p.get('curve_turn_gain', 0.85))
+            hold_gain = float(self.p.get('curve_hold_gain', 0.40))
+            # A straight reference hold fights a bend, so it only trims the
+            # near edge while the lookahead turn does the steering.
+            if abs(curve_turn) > 0.20:
+                hold_gain *= 0.45
+            raw = turn_gain * curve_turn + hold_gain * edge_hold
+            heading = curve_turn
+            lateral = edge_hold
+            going_straight = abs(curve_turn) < 0.18 and abs(edge_hold) < 0.25
+            reasons.append(
+                f'curve ribbon turn={curve_turn:+.3f} hold={edge_hold:+.3f} '
+                f'travel={travel:+.1f}px section={int(section)}'
+            )
+            if white_near_x is not None and white_far_x is not None:
+                reasons.append(f'white edge {white_near_x:.1f}->{white_far_x:.1f}')
+            if yellow_near_x is not None and yellow_far_x is not None:
+                reasons.append(f'yellow edge {yellow_near_x:.1f}->{yellow_far_x:.1f}')
+
         return VisionDebug(
             white_mask=white,
             yellow_mask=yellow,
@@ -548,4 +768,13 @@ class DeltaVision:
             crop_near_right=near_right,
             crop_far_right=far_right,
             crop_open=crop_open,
+            curve_mode=curve_mode,
+            curve_turn=float(curve_turn),
+            edge_hold=float(edge_hold),
+            white_near_x=white_near_x,
+            white_far_x=white_far_x,
+            yellow_near_x=yellow_near_x,
+            yellow_far_x=yellow_far_x,
+            kept_white_marks=kept_white_marks,
+            section=int(section),
         )

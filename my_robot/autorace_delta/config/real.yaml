@@ -72,6 +72,16 @@ delta:
 
     horiz_bar_width_frac: 0.28
     stop_bar_open_px: 36
+    horiz_close_px: 13
+    horiz_bar_max_height_px: 30
+    horiz_bar_aspect: 3.0
+    horiz_run_min_px: 36
+    horiz_bar_dilate_px: 3
+    edge_track_jump_px: 26.0
+    curve_travel_px: 22.0
+    curve_turn_norm_px: 56.0
+    curve_turn_gain: 0.85
+    curve_hold_gain: 0.40
 
     bricks_front_m: 0.88
     bricks_bias: 0.42
