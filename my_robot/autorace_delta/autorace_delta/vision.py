@@ -9,6 +9,7 @@ import cv2
 import numpy as np
 
 from autorace_delta.lane_ridge import cross_bars, paint, ridge_steer, track_lane
+from autorace_delta.park_bars import road_white_bars
 
 
 Point = Tuple[float, float]
@@ -637,11 +638,12 @@ class DeltaVision:
         if int(section) == 8:
             # Steering still ignores the white marks. The parking view keeps the
             # road-level white bar, including the near bar below the lane crop.
-            horiz = cv2.bitwise_or(horiz, self._road_white_bars(hsv))
             if str(self.p.get('vision_profile', 'sim')) == 'real':
-                # Bay side lines are not enough. Keep the horizontal road bar,
-                # including the cross bar that lies on the blue bay paint.
-                horiz = cv2.bitwise_or(horiz, cross_bars(hsv))
+                # Real frames: keep the thin white road line. The older masks
+                # also painted the pale floor and the blue bay.
+                horiz = road_white_bars(hsv)
+            else:
+                horiz = cv2.bitwise_or(horiz, self._road_white_bars(hsv))
         y0 = crop_top
         y1 = crop_bot
         # A short visible segment can fall between sparse rows. Scan the crop.
