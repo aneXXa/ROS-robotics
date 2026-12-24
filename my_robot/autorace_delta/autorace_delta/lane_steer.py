@@ -15,6 +15,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
+from autorace_delta.lane_ridge import mask_track, ridge_steer
 from autorace_delta.vision import VisionDebug
 
 STRAIGHT = 'STRAIGHT'
@@ -109,6 +110,14 @@ class LaneSteer:
 
     def step(self, vision: VisionDebug) -> LaneOut:
         height, width = vision.white_clean.shape[:2]
+        if str(self.p.get('vision_profile', 'sim')) == 'real':
+            y0 = int(vision.crop_top or 0)
+            y1 = int(vision.crop_bottom or height)
+            yellow = mask_track(vision.yellow_clean, y0, y1, True)
+            white = mask_track(vision.white_clean, y0, y1, False, yellow)
+            error, reason = ridge_steer(yellow, white, y0, y1, width)
+            self.mode = STRAIGHT
+            return LaneOut(error, STRAIGHT, False, reason)
         _ = height
         min_pixels = int(self.p.get('lane_min_pixels', 30))
         # robocar_lane uses 0.28 of the image width when one tape is missing.

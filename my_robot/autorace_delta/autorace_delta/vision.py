@@ -8,6 +8,8 @@ from typing import List, Optional, Sequence, Tuple
 import cv2
 import numpy as np
 
+from autorace_delta.lane_ridge import cross_bars, paint, ridge_steer, track_lane
+
 
 Point = Tuple[float, float]
 
@@ -636,6 +638,10 @@ class DeltaVision:
             # Steering still ignores the white marks. The parking view keeps the
             # road-level white bar, including the near bar below the lane crop.
             horiz = cv2.bitwise_or(horiz, self._road_white_bars(hsv))
+            if str(self.p.get('vision_profile', 'sim')) == 'real':
+                # Bay side lines are not enough. Keep the horizontal road bar,
+                # including the cross bar that lies on the blue bay paint.
+                horiz = cv2.bitwise_or(horiz, cross_bars(hsv))
         y0 = crop_top
         y1 = crop_bot
         # A short visible segment can fall between sparse rows. Scan the crop.
@@ -870,6 +876,28 @@ class DeltaVision:
                 reasons.append(f'white edge {white_near_x:.1f}->{white_far_x:.1f}')
             if yellow_near_x is not None and yellow_far_x is not None:
                 reasons.append(f'yellow edge {yellow_near_x:.1f}->{yellow_far_x:.1f}')
+
+        if str(self.p.get('vision_profile', 'sim')) == 'real' and int(section) not in (8, 10):
+            # Real frames: the pale floor and the blue wall fill a global white
+            # mask. Steer from the tracked tape ridges instead.
+            yellow_track, white_track = track_lane(
+                hsv, crop_top, crop_bot, yellow_s=max(55, int(self.p.get('yellow_s_low', 40)))
+            )
+            yellow_clean = np.zeros_like(yellow_clean)
+            white_clean = np.zeros_like(white_clean)
+            paint(yellow_clean, yellow_track)
+            paint(white_clean, white_track)
+            ridge_error, ridge_reason = ridge_steer(
+                yellow_track, white_track, crop_top, crop_bot, w
+            )
+            raw = ridge_error
+            used_yellow = len(yellow_track) >= 4
+            used_white = len(white_track) >= 4
+            yellow_pts = [(pt[0], float(y)) for y, pt in sorted(yellow_track.items())]
+            white_pts = [(pt[0], float(y)) for y, pt in sorted(white_track.items())]
+            yellow_fit = _fit(yellow_pts, min_pts)
+            white_fit = _fit(white_pts, min_pts)
+            reasons.append(ridge_reason)
 
         return VisionDebug(
             white_mask=white,
