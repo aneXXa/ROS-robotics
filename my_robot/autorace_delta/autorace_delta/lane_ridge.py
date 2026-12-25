@@ -77,15 +77,39 @@ def ridge_rows(hsv: np.ndarray, y0: int, y1: int, yellow_s: int = 55):
     return yellow_rows, white_rows
 
 
+def _seed_row_ok(rows, y: int, y0: int, y1: int, yellow: bool, width: int) -> bool:
+    """A far tape may seed the track only when the next rows stay on it."""
+    need = 6
+    prev = None
+    seen = 0
+    for yy in range(y, max(y0 - 1, y - 14), -1):
+        cands = list(rows.get(yy, []))
+        if yellow:
+            cands = [c for c in cands if c[0] < 0.62 * width]
+        if not cands:
+            if seen:
+                break
+            continue
+        pick = min(cands, key=lambda c: c[0]) if prev is None else min(cands, key=lambda c: abs(c[0] - prev))
+        if prev is not None and abs(pick[0] - prev) > 34:
+            break
+        prev = pick[0]
+        seen += 1
+        if seen >= need:
+            return True
+    return False
+
+
 def track_yellow(rows, y0: int, y1: int, width: int = 640) -> Track:
     chosen: Track = {}
     prev = None
+    near_seed = y0 + 0.45 * (y1 - y0)
     for y in range(y1 - 1, y0 - 1, -1):
         cands = [c for c in rows.get(y, []) if c[0] < 0.62 * width]
         if not cands:
             continue
         if prev is None:
-            if y < y0 + 0.45 * (y1 - y0) and not chosen:
+            if y < near_seed and not _seed_row_ok(rows, y, y0, y1, True, width):
                 continue
             pick = min(cands, key=lambda c: c[0])
         else:
@@ -110,7 +134,8 @@ def track_white(rows, yellow: Track, y0: int, y1: int, width: int = 640) -> Trac
         if not cands:
             continue
         if prev is None:
-            if y < y0 + 0.40 * (y1 - y0) and not chosen:
+            near_seed = y0 + 0.40 * (y1 - y0)
+            if y < near_seed and not _seed_row_ok(rows, y, y0, y1, False, width):
                 continue
             pick = min(cands, key=lambda c: c[0])
         else:
@@ -165,60 +190,116 @@ def half_at(y: float, y0: int, y1: int, width: int) -> float:
     return (0.20 + 0.16 * min(max(t, 0.0), 1.0)) * width
 
 
-def ridge_steer(yellow: Track, white: Track, y0: int, y1: int, width: int) -> Tuple[float, str]:
-    """Near lane center plus the bend ahead. Positive means turn left."""
-    ys = sorted(set(yellow) | set(white))
-    if len(ys) < 4:
-        return 0.0, 'ridge: too few edge rows'
-    split = ys[len(ys) // 2]
+def _continuous(track: Track, y_lo: int, y_hi: int, min_rows: int = 5, max_gap: int = 12) -> bool:
+    ys = sorted(y for y in track if y_lo <= y < y_hi)
+    if len(ys) < min_rows:
+        return False
+    if ys[-1] - ys[0] < min_rows - 1:
+        return False
+    return max((b - a) for a, b in zip(ys, ys[1:])) <= max_gap
+
+
+def pair_half_width(yellow: Track, white: Track, y0: int, y1: int, width: int) -> Optional[float]:
+    """Half lane width from a valid near pair. None when the pair is not a lane."""
+    split = y0 + (y1 - y0) // 2
+    yn = band_x(yellow, split, y1)
+    wn = band_x(white, split, y1)
+    yf = band_x(yellow, y0, split)
+    wf = band_x(white, y0, split)
+    if yn is None or wn is None:
+        return None
+    if yn > 0.50 * width or wn < 0.52 * width or wn - yn < 40.0:
+        return None
+    yellow_rows = 4 if yn < 30.0 else 5
+    if not _continuous(yellow, split, y1, min_rows=yellow_rows) or not _continuous(white, split, y1):
+        return None
+    if yf is not None and wf is not None and (wn - yn) + 8.0 < (wf - yf):
+        return None
+    return 0.5 * (wn - yn)
+
+
+def ridge_steer(
+    yellow: Track,
+    white: Track,
+    y0: int,
+    y1: int,
+    width: int,
+    last_half: Optional[float] = None,
+) -> Tuple[float, str]:
+    """Near two-edge midpoint, or a moderate recovery when one edge is gone.
+
+    Positive error means turn left. Half-width is not substituted while both
+    edges form a valid pair.
+    """
+    split = y0 + max(y1 - y0, 1) // 2
     yn = band_x(yellow, split, y1)
     yf = band_x(yellow, y0, split)
     wn = band_x(white, split, y1)
     wf = band_x(white, y0, split)
+    half = pair_half_width(yellow, white, y0, y1, width)
+    cam = 0.5 * float(width)
 
-    # Yellow only. A straight yellow already walks right as it goes away.
-    # A shrinking half-lane would turn that perspective into a false right steer.
-    if wn is None and wf is None and yn is not None:
-        near_term = -((yn - 48.0) / 150.0)
-        far_term = 0.0 if yf is None else -((yf - 168.0) / 170.0)
-        error = float(np.clip(0.62 * near_term + 0.55 * far_term, -1.0, 1.0))
+    if half is not None and yn is not None and wn is not None:
+        c_near = 0.5 * (yn + wn)
+        lateral = -(c_near - cam) / max(cam, 1.0)
+        heading = 0.0
+        c_far = c_near
+        if yf is not None and wf is not None and wf - yf > 40.0:
+            c_far = 0.5 * (yf + wf)
+            drift = c_near - c_far
+            # A real curve walks the far edge along the same side. A jump
+            # across the lane center is the neighboring arc.
+            jumped = (wf < cam and wn > cam) or (yf > cam and yn < cam)
+            if not jumped and abs(drift) >= 36.0:
+                heading = float(np.clip(drift / 130.0, -1.0, 1.0))
+                # A far bend must not reverse a clear near-center correction.
+                if lateral * heading < 0.0 and abs(lateral) > 0.06:
+                    heading *= 0.25
+        error = float(np.clip(0.85 * lateral + 0.55 * heading, -1.0, 1.0))
         return error, (
-            f'ridge yellow only Yn={yn:.1f} '
-            f'Yf={"none" if yf is None else f"{yf:.1f}"}'
+            f'ridge pair center {c_near:.1f}->{c_far:.1f} lat={lateral:+.3f} '
+            f'head={heading:+.3f} half={half:.1f}'
         )
 
-    def center(yx, wx, y_lo, y_hi):
-        half = half_at(0.5 * (y_lo + y_hi), y0, y1, width)
-        if yx is not None and wx is not None and wx - yx > 40:
-            return 0.5 * (yx + wx)
-        if wx is not None:
-            return wx - half
-        if yx is not None:
-            return yx + half
-        return None
+    near_yellow = yn is not None and _continuous(yellow, split, y1, min_rows=4)
+    near_white = wn is not None and _continuous(white, split, y1, min_rows=5)
+    if near_yellow and near_white:
+        # Both near edges exist, but they are not one lane. Do not invent a turn.
+        return 0.0, 'ridge: pair rejected'
 
-    c_near = center(yn, wn, split, y1)
-    c_far = center(yf, wf, y0, split)
-    if c_near is None:
-        c_near = center(band_x(yellow, y0, y1), band_x(white, y0, y1), y0, y1)
-    if c_near is None:
-        return 0.0, 'ridge: no lane center'
-    if c_far is None:
-        c_far = c_near
-    lateral = -(c_near - width * 0.5) / (width * 0.5)
-    drift = c_near - c_far
-    bend = 0.0 if abs(drift) < 36.0 else float(np.clip(drift / 130.0, -1.0, 1.0))
-    error = float(np.clip(0.75 * lateral + 0.90 * bend, -1.0, 1.0))
-    # Far yellow missing: the half-lane center hides a left bend that the
-    # white edge itself still shows. A straight white loses less than 145 px.
-    if yf is None and wn is not None and wf is not None:
-        travel = wf - wn
-        if travel <= -145.0 and error < 0.40:
-            bend = float(np.clip((-travel - 120.0) / 50.0, 0.0, 1.0))
-            error = float(np.clip(0.55 * lateral + 0.95 * bend, -1.0, 1.0))
-    return error, (
-        f'ridge center {c_near:.1f}->{c_far:.1f} drift={drift:.1f} bend={bend:+.2f}'
-    )
+    use_half = float(last_half) if last_half is not None else half_at(0.5 * (split + y1), y0, y1, width)
+    if wn is not None or (wf is not None and yn is None and yf is None):
+        white_x = wn if wn is not None else wf
+        if white_x is None or float(white_x) < 0.52 * width:
+            return 0.0, 'ridge: white edge is not the right lane edge'
+        expected = cam + use_half
+        # Yellow edge lost: recover left. Keep the command moderate.
+        error = 0.22
+        if white_x is not None and abs(float(white_x) - expected) < 28.0:
+            error = 0.08
+        # Near center already close: do not boost a single-white bend.
+        if white_x is not None and abs((float(white_x) - use_half) - cam) < 24.0:
+            error = min(error, 0.10)
+        return float(np.clip(error, 0.0, 0.28)), (
+            f'ridge white only recover left Wx={float(white_x):.1f} half={use_half:.1f}'
+        )
+    if yn is not None or yf is not None:
+        yellow_x = yn if yn is not None else yf
+        if yellow_x is None or float(yellow_x) > 0.45 * width:
+            return 0.0, 'ridge: yellow edge is not the left lane edge'
+        expected = cam - use_half
+        # White edge lost: recover right. Keep the command moderate.
+        error = -0.22
+        walks_right = yf is not None and yn is not None and yf > yn + 40.0
+        if yellow_x is not None and float(yellow_x) < 70.0 and walks_right:
+            # The left tape is still where a centered straight puts it.
+            error = -0.06
+        elif yellow_x is not None and abs(float(yellow_x) - expected) < 28.0:
+            error = -0.08
+        return float(np.clip(error, -0.28, 0.0)), (
+            f'ridge yellow only recover right Yx={float(yellow_x):.1f} half={use_half:.1f}'
+        )
+    return 0.0, 'ridge: both edges lost'
 
 
 def cross_bars(hsv: np.ndarray) -> np.ndarray:

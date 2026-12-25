@@ -54,6 +54,8 @@ PARAM_DEFAULTS = {
     'lateral_norm_px': 80.0,
     'center_heading_norm_px': 40.0,
     'ema_alpha': 0.45,
+    'error_slew': 0.12,
+    'lost_hold_frames': 4,
     'crop_top_frac': 0.46,
     'crop_bottom_frac': 0.70,
     'crop_open_frac': 0.58,
@@ -147,6 +149,7 @@ class DeltaNode(Node):
         self._section = AWAITING_START
         self._lidar: Optional[LidarSituation] = None
         self._error = 0.0
+        self._slew_raw = 0.0
         self._last_image: Optional[object] = None
         self._odom_yaw: Optional[float] = None
         self._imu_yaw: Optional[float] = None
@@ -229,8 +232,8 @@ class DeltaNode(Node):
         signed = float(self._p['error_sign']) * float(self._p['error_scale']) * raw
         return _clamp(signed, -float(self._p['error_limit']), float(self._p['error_limit']))
 
-    def _bricks(self, vision: VisionDebug) -> tuple[float, str]:
-        raw = vision.raw_error
+    def _bricks(self, vision: VisionDebug, line_raw: Optional[float] = None) -> tuple[float, str]:
+        raw = vision.raw_error if line_raw is None else float(line_raw)
         reason = vision.reason
         lid = self._lidar
         if lid is None or lid.front_min >= float(self._p['bricks_front_m']) or lid.free_side is None:
@@ -286,7 +289,10 @@ class DeltaNode(Node):
             park_status = DONE
             reason = reason + '; parking done, follow the lane'
         elif self._section == BRICKS:
-            raw, reason = self._bricks(vision)
+            # Keep the lane from the tapes. A block edge is not a road edge.
+            steered = self._lane.step(vision)
+            raw, reason = self._bricks(vision, line_raw=steered.error)
+            reason = steered.reason + '; ' + reason
             turned = self._turn.step(vision, self._yaw(), self._section, raw)
             if turned.state != LINE:
                 raw = turned.error
@@ -301,6 +307,13 @@ class DeltaNode(Node):
             reason = steered.reason
             if self._section == AWAITING_START:
                 reason += '; AWAITING_START: error is published, wheels are not commanded by delta'
+
+        if self._section != PARKING:
+            slew = float(self._p.get('error_slew', 0.12))
+            raw = max(self._slew_raw - slew, min(self._slew_raw + slew, raw))
+            self._slew_raw = float(raw)
+        else:
+            self._slew_raw = float(raw)
 
         limited = self._limit(raw)
         alpha = float(self._p['ema_alpha'])

@@ -15,7 +15,7 @@ from typing import Optional
 import cv2
 import numpy as np
 
-from autorace_delta.lane_ridge import mask_track, ridge_steer
+from autorace_delta.lane_ridge import mask_track, pair_half_width, ridge_steer
 from autorace_delta.vision import VisionDebug
 
 STRAIGHT = 'STRAIGHT'
@@ -100,6 +100,64 @@ class LaneSteer:
         self.exit_votes = 0
         self.last_turn_error = 0.0
         self.straight_slope: Optional[float] = None
+        self.last_half: Optional[float] = None
+        self.last_error = 0.0
+        self.lost_frames = 0
+        self.turn_sign = 0
+        self.turn_frames = 0
+        self.exit_votes_turn = 0
+
+    def _hold_and_limit(
+        self,
+        error: float,
+        reason: str,
+        pair_ok: bool,
+        width: int,
+    ) -> tuple[float, str]:
+        """Keep a turn sign, hold a lost lane briefly, and limit one-frame jumps."""
+        _ = width
+        if 'both edges lost' in reason:
+            self.lost_frames += 1
+            hold_n = int(self.p.get('lost_hold_frames', 4))
+            if self.lost_frames <= hold_n:
+                held = max(-0.12, min(0.12, self.last_error))
+                error = held
+                reason += '; hold last small error'
+            else:
+                error = 0.0
+                reason += '; lost lane, error cleared'
+        else:
+            self.lost_frames = 0
+
+        if pair_ok and abs(error) < 0.08:
+            self.exit_votes_turn += 1
+            need = 6 if self.turn_frames > 18 else 3
+            if self.exit_votes_turn >= need:
+                self.turn_sign = 0
+                self.turn_frames = 0
+        else:
+            self.exit_votes_turn = 0
+
+        if not pair_ok and abs(error) >= 0.08:
+            sign = 1 if error > 0.0 else -1
+            if self.turn_sign == 0:
+                self.turn_sign = sign
+                self.turn_frames = 1
+            elif sign != self.turn_sign:
+                # Outer arc still governs the turn. Do not flip on one bend.
+                error = abs(error) * float(self.turn_sign)
+                reason += '; keep turn sign'
+                self.turn_frames += 1
+            else:
+                self.turn_frames += 1
+        elif self.turn_sign != 0:
+            self.turn_frames += 1
+            if error * self.turn_sign < 0.0 and not pair_ok:
+                error = abs(error) * float(self.turn_sign)
+                reason += '; keep turn sign'
+
+        self.last_error = float(error)
+        return float(error), reason
 
     def _delta_error(self, keeper: Optional[float]) -> float:
         # Lane keeper turns right when its error is positive. Delta publishes
@@ -115,9 +173,17 @@ class LaneSteer:
             y1 = int(vision.crop_bottom or height)
             yellow = mask_track(vision.yellow_clean, y0, y1, True)
             white = mask_track(vision.white_clean, y0, y1, False, yellow)
-            error, reason = ridge_steer(yellow, white, y0, y1, width)
+            width_px = int(vision.white_clean.shape[1])
+            half = pair_half_width(yellow, white, y0, y1, width_px)
+            if half is not None:
+                self.last_half = half
+            error, reason = ridge_steer(
+                yellow, white, y0, y1, width_px, last_half=self.last_half
+            )
+            error, reason = self._hold_and_limit(error, reason, half is not None, width_px)
             self.mode = STRAIGHT
-            return LaneOut(error, STRAIGHT, False, reason)
+            _ = width
+            return LaneOut(error, STRAIGHT, 'white only' in reason, reason)
         _ = height
         min_pixels = int(self.p.get('lane_min_pixels', 30))
         # robocar_lane uses 0.28 of the image width when one tape is missing.

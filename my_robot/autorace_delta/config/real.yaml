@@ -32,6 +32,8 @@ delta:
     lateral_norm_px: 120.0
     center_heading_norm_px: 60.0
     ema_alpha: 0.45
+    error_slew: 0.12
+    lost_hold_frames: 4
 
     # Crop window, fractions of the camera frame. Recheck on the first real frame.
     # Vertical crop hides the background. Far left/right hide a neighboring lane

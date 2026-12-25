@@ -883,7 +883,7 @@ class DeltaVision:
             # Real frames: the pale floor and the blue wall fill a global white
             # mask. Steer from the tracked tape ridges instead.
             yellow_track, white_track = track_lane(
-                hsv, crop_top, crop_bot, yellow_s=max(55, int(self.p.get('yellow_s_low', 40)))
+                hsv, crop_top, crop_bot, yellow_s=int(self.p.get('yellow_s_low', 40))
             )
             yellow_clean = np.zeros_like(yellow_clean)
             white_clean = np.zeros_like(white_clean)
