@@ -12,7 +12,7 @@ delta:
     scan_topic: /scan
     odom_topic: /odom
     imu_topic: /ap/imu/experimental/data
-    # Robot classifier publishes the latched flag here as std_msgs/Int8.
+    # track_classifier: std_msgs/Int8, RELIABLE + VOLATILE + KEEP_LAST (depth 10).
     c_section_topic: /classifier/c_section
     c_section_type: int8
     angular_error_topic: /delta/angular_error

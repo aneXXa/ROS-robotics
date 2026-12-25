@@ -165,16 +165,17 @@ class DeltaNode(Node):
         self.create_subscription(LaserScan, str(self._p['scan_topic']), self._on_scan, qos_profile_sensor_data)
         self.create_subscription(Odometry, str(self._p['odom_topic']), self._on_odom, 10)
         self.create_subscription(Imu, str(self._p['imu_topic']), self._on_imu, qos_profile_sensor_data)
-        # The robot classifier latches /classifier/c_section as Int8.
-        # Simulation keeps the harness topic /c_section as Int32.
+        # track_classifier publishes /classifier/c_section as Int8 with default
+        # rclpy QoS (RELIABLE, VOLATILE, KEEP_LAST depth 10). TRANSIENT_LOCAL here
+        # refuses that publisher. Simulation keeps /c_section as Int32 with depth 10.
         section_type = str(self._p['c_section_type']).strip().lower()
         if section_type == 'int8':
             section_msg = Int8
             section_qos = QoSProfile(
                 reliability=ReliabilityPolicy.RELIABLE,
-                durability=DurabilityPolicy.TRANSIENT_LOCAL,
+                durability=DurabilityPolicy.VOLATILE,
                 history=HistoryPolicy.KEEP_LAST,
-                depth=1,
+                depth=10,
             )
         else:
             section_msg = Int32
