@@ -54,6 +54,39 @@ class TurnController:
         self.enter_votes = 0
         self.straight_votes = 0
         self.last_bend = 0.0
+        self.reentry_lock = False
+        self.hold_yaw: Optional[float] = None
+        self.fixed_corner = False
+
+    def begin_left(self, yaw: float) -> None:
+        """Start the known left corner from the east road onto the north road.
+
+        Heading north, that corner turns toward west, which increases yaw.
+        """
+        self.state = TURN
+        self.direction = 1
+        self.yaw0 = float(yaw)
+        self.target = TURN_ANGLE_RAD
+        self.enter_votes = 0
+        self.straight_votes = 0
+        self.reentry_lock = False
+        self.fixed_corner = True
+
+    def _finish(
+        self,
+        line_error: float,
+        progress_deg: float,
+        target_deg: float,
+        reason: str,
+        yaw: Optional[float],
+    ) -> TurnOut:
+        # The corner exit still looks bent. A new 90 deg hold here kept turning
+        # the car after the heading was already on the next straight.
+        self.reset()
+        self.reentry_lock = True
+        if yaw is not None:
+            self.hold_yaw = float(yaw)
+        return TurnOut(line_error, LINE, 0, progress_deg, target_deg, False, reason)
 
     def white_bend(self, vision) -> float:
         """Far white edge versus the straight reference. Negative means a left bend."""
@@ -118,7 +151,33 @@ class TurnController:
         white_ok = bool(vision.used_white and vision.white_fit.ok)
 
         if self.state == LINE:
-            if white_ok and abs(bend) >= enter:
+            if self.reentry_lock:
+                if white_ok and abs(bend) < enter:
+                    self.straight_votes += 1
+                else:
+                    self.straight_votes = 0
+                if self.straight_votes >= int(self.p.get('turn_exit_frames', 4)):
+                    self.reentry_lock = False
+                    self.straight_votes = 0
+                else:
+                    self.last_bend = bend
+                    return TurnOut(
+                        line_error, LINE, 0, 0.0, 0.0, False,
+                        f'turn LINE settle white_bend={bend:+.1f}px',
+                    )
+            # After the bumps the car is still heading north. The white-edge
+            # bend on that approach pointed the wrong way, and an early hold
+            # left the road. Delta starts the known left corner after a short
+            # approach. Until the heading leaves north, a bend must not start
+            # its own turn.
+            north_approach = (
+                int(section) == 5
+                and bool(self.p.get('north_approach_right_only', False))
+                and yaw is not None
+                and abs(wrap_pi(float(yaw) - math.pi / 2.0)) < 0.55
+            )
+            left_bend = bend < 0.0
+            if white_ok and abs(bend) >= enter and not (north_approach and left_bend):
                 self.enter_votes += 1
             else:
                 self.enter_votes = 0
@@ -149,7 +208,10 @@ class TurnController:
             target_deg = math.degrees(self.target)
             reverse_before = math.radians(float(self.p.get('zigzag_abort_deg', 55.0)))
             reversed_bend = white_ok and bend * self.direction > enter
-            if reversed_bend and progress < reverse_before:
+            # The first corner reverses the white bend before 90 deg. Only the
+            # zigzag free-move, section 5, may leave the fixed arc for that.
+            zigzag_section = int(section) == 5 and not self.fixed_corner
+            if zigzag_section and reversed_bend and progress < reverse_before:
                 self.state = ZIGZAG
                 self.straight_votes = 0
             else:
@@ -173,10 +235,10 @@ class TurnController:
                 else:
                     self.straight_votes = 0
                 if done_angle and (white_straight or progress >= self.target):
-                    self.reset()
-                    return TurnOut(
-                        line_error, LINE, 0, progress_deg, target_deg, False,
+                    return self._finish(
+                        line_error, progress_deg, target_deg,
                         f'turn done yaw={progress_deg:.0f}/{target_deg:.0f}; back to white line',
+                        yaw,
                     )
                 side = 'left' if self.direction > 0 else 'right'
                 return TurnOut(
@@ -186,17 +248,20 @@ class TurnController:
                 )
 
         # ZIGZAG, or a turn that just became a zigzag.
-        error = self._white_error(vision, bend)
+        # A missing white edge used to keep the zigzag alive. The sim clamp then
+        # held a hard swing until the car left the north road.
+        if white_ok:
+            error = self._white_error(vision, bend)
+        else:
+            error = max(-0.12, min(0.12, line_error))
         if white_ok and abs(bend) <= straight_px:
+            self.straight_votes += 1
+        elif not white_ok:
             self.straight_votes += 1
         else:
             self.straight_votes = 0
         if self.straight_votes >= int(self.p.get('turn_exit_frames', 4)):
-            self.reset()
-            return TurnOut(
-                line_error, LINE, 0, 0.0, 0.0, False,
-                'zigzag done; back to white line',
-            )
+            return self._finish(line_error, 0.0, 0.0, 'zigzag done; back to white line', yaw)
         self.last_bend = bend
         return TurnOut(
             error, ZIGZAG, self.direction, 0.0, 0.0, True,

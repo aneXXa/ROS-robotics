@@ -108,6 +108,59 @@ def test_zigzag_reverse_does_not_hold_one_arc():
     assert still.state == ZIGZAG
 
 
+def test_zigzag_ends_when_the_white_edge_disappears():
+    ctrl = TurnController(PARAMS)
+    _enter(ctrl, _vision(bend_left=True), 0.0)
+    reversed_out = ctrl.step(_vision(bend_right=True), math.radians(20.0), 5, 0.0)
+    assert reversed_out.state == ZIGZAG
+    missing = _vision()
+    missing.used_white = False
+    missing.white_fit = LineFit(-281.4, 3.039, [], False)
+    out = reversed_out
+    for _ in range(4):
+        out = ctrl.step(missing, math.radians(40.0), 5, 0.04)
+    assert out.state == LINE
+
+
+def test_finished_corner_does_not_start_another_hold_while_still_bent():
+    ctrl = TurnController(PARAMS)
+    _enter(ctrl, _vision(bend_left=True), 0.0)
+    done = ctrl.step(_vision(bend_left=True), math.radians(92.0), 3, 0.02)
+    assert done.state == LINE
+    # The exit still looks bent, but the heading is already on the next road.
+    again = ctrl.step(_vision(bend_left=True), math.radians(92.0), 3, 0.02)
+    assert again.state == LINE
+    assert 'settle' in again.reason
+
+
+def test_begin_left_holds_a_positive_corner_command():
+    ctrl = TurnController(PARAMS)
+    ctrl.begin_left(math.pi / 2.0)
+    held = ctrl.step(_vision(bend_right=True), math.pi / 2.0, 5, 0.0)
+    assert held.state == TURN
+    assert held.direction == 1
+    assert held.error > 0.0
+    still = ctrl.step(_vision(bend_right=True), math.pi / 2.0 + 0.2, 5, 0.0)
+    assert still.state == TURN
+    assert still.direction == 1
+
+
+def test_north_approach_ignores_a_left_bend_until_heading_leaves_north():
+    params = dict(PARAMS)
+    params['north_approach_right_only'] = True
+    ctrl = TurnController(params)
+    left = _vision(bend_left=True)
+    out = None
+    for _ in range(4):
+        out = ctrl.step(left, math.pi / 2.0, 5, 0.01)
+    assert out.state == LINE
+    right = None
+    for _ in range(3):
+        right = ctrl.step(_vision(bend_right=True), math.pi / 2.0, 5, 0.01)
+    assert right.state == TURN
+    assert right.direction == -1
+
+
 def test_closing_corner_extends_to_one_eighty_while_white_still_bends():
     ctrl = TurnController(PARAMS)
     _enter(ctrl, _vision(bend_left=True), 0.0)

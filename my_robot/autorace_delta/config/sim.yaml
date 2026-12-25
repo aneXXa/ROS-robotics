@@ -100,11 +100,16 @@ delta:
     turn_straight_px: 10.0
     turn_enter_frames: 3
     turn_exit_frames: 4
-    turn_hold_error: 0.42
+    # Sim harness yaw rate is 0.85 * error at 0.10 m/s. 0.24 holds a corner
+    # near the 0.55 m track radius. The real profile keeps 0.42.
+    turn_hold_error: 0.24
     turn_white_gain: 0.55
     turn_bend_norm_px: 40.0
     zigzag_bend_gain: 0.55
     zigzag_abort_deg: 55.0
+    # After the bumps the car is heading north. Delta starts the left corner
+    # onto the westbound north road after a short approach.
+    north_approach_right_only: true
 
     # robocar_lane baseline: midpoint of both tape centroids.
     # One missing tape uses a half-lane offset of 0.28 of the image width.
@@ -114,8 +119,13 @@ delta:
     turn_near_straight: 0.22
 
     bricks_front_m: 0.88
-    bricks_bias: 0.42
-    bricks_keep_line: 0.70
+    # Sim bricks shift toward the free side, then the lane returns to the gap.
+    # A larger left bias walked into the parking bays. Westbound heading is held
+    # in delta while this flag is set.
+    bricks_bias: 0.16
+    bricks_keep_line: 0.85
+    straight_error_limit: 0.10
+    turn_slew: 0.08
 
     park_look_split_px: 320.0
     park_side_m: 1.15

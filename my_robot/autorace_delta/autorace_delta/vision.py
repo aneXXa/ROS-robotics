@@ -844,9 +844,12 @@ class DeltaVision:
             bends.append(measured - expected)
         travel = float(np.mean(bends)) if bends else 0.0
         bend_px = float(self.p.get('curve_travel_px', 18.0)) * scale_x
+        # A turn starts only on FREE_MOVE, after the straight trial flag.
+        # Seeing the next bend during SPEED_UP, BREAK, BUMPY_ROAD, or DOOR
+        # is not permission to turn.
         free_move = int(section) in (3, 5, 7, 9, 11)
         bent = abs(travel) >= bend_px
-        if (free_move or bent) and bends and (used_white or used_yellow):
+        if free_move and bent and bends and (used_white or used_yellow):
             # Edge ribbon: compare how each visible edge travels from the near
             # band to the far band with the same travel on a straight reference.
             # A left bend puts the far edge left of that reference, so the turn

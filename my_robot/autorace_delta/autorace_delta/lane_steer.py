@@ -108,7 +108,7 @@ class LaneSteer:
             return 0.0
         return float(-keeper)
 
-    def step(self, vision: VisionDebug) -> LaneOut:
+    def step(self, vision: VisionDebug, straight_only: bool = False) -> LaneOut:
         height, width = vision.white_clean.shape[:2]
         if str(self.p.get('vision_profile', 'sim')) == 'real':
             y0 = int(vision.crop_top or 0)
@@ -122,12 +122,31 @@ class LaneSteer:
         min_pixels = int(self.p.get('lane_min_pixels', 30))
         # robocar_lane uses 0.28 of the image width when one tape is missing.
         half = float(self.p.get('lane_half_frac', 0.28))
-        yellow_x = mask_centroid_x(vision.yellow_clean, min_pixels)
-        white_x = mask_centroid_x(vision.white_clean, min_pixels)
+        yellow_mask = vision.yellow_clean
+        white_mask = vision.white_clean
+        if straight_only:
+            # The next corner sits in the far crop. A straight trial follows
+            # only the near tape, until the passed flag allows a turn.
+            near = int(vision.crop_open or vision.near_y or 0)
+            yellow_mask = yellow_mask.copy()
+            white_mask = white_mask.copy()
+            yellow_mask[:near, :] = 0
+            white_mask[:near, :] = 0
+        yellow_x = mask_centroid_x(yellow_mask, min_pixels)
+        white_x = mask_centroid_x(white_mask, min_pixels)
         # One law for the straight and the turn: no separate white-only mode.
         self.mode = STRAIGHT
+        if straight_only and yellow_x is None and white_x is None:
+            # No near tape. Heading hold in delta keeps the straight trial
+            # from starting the next corner.
+            return LaneOut(0.0, STRAIGHT, False, 'straight trial waits for both tapes')
         keeper = keeper_error(yellow_x, white_x, width, half)
         error = self._delta_error(keeper)
+        if straight_only and (yellow_x is None or white_x is None):
+            # The bumpy straight often loses one near tape. A full half-lane
+            # guess turned the car during BREAK, so the correction stays small.
+            # Delta still clamps the straight trial and holds the road heading.
+            error *= 0.45
         if yellow_x is not None and white_x is not None:
             how = 'both tape centroids'
         elif white_x is not None:
@@ -136,6 +155,10 @@ class LaneSteer:
             how = 'yellow centroid, white missing'
         else:
             how = 'no tape centroid'
+        if straight_only:
+            how = 'near ' + how
+            if yellow_x is None or white_x is None:
+                how += '; one tape'
         return LaneOut(
             error,
             STRAIGHT,
